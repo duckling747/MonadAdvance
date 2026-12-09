@@ -1,0 +1,1235 @@
+
+{-# LANGUAGE RecordWildCards #-}
+{-# LANGUAGE LambdaCase #-}
+
+module CPU.Core
+    ( CPU(..)
+    , newCPU
+    , getReg
+    , setReg
+    , stepCPU
+    , triggerIRQ
+    ) where
+
+import CPU.ALU (barrelShiftImm, evalAlu)
+import CPU.Arm (decodeArm, decodeCondition)
+import CPU.Instruction
+import CPU.Thumb (decodeThumb)
+import Control.Monad (forM_, when)
+import Data.Bits
+    ( (.&.)
+    , (.|.)
+    , clearBit
+    , complement
+    , popCount
+    , rotateR
+    , setBit
+    , shiftL
+    , shiftR
+    , testBit
+    )
+import Data.IORef (IORef, newIORef, readIORef, writeIORef)
+import Data.Int (Int8, Int16, Int32)
+import Data.Vector.Unboxed.Mutable (IOVector)
+import Data.Vector.Unboxed.Mutable qualified as MV
+import Data.Word (Word8, Word16, Word32)
+import Memory.Bus
+    ( Bus(..)
+    , read8
+    , read16
+    , read32
+    , resetRam
+    , write8
+    , write16
+    , write32
+    )
+
+data CpuMode
+    = ModeUser | ModeFIQ | ModeIRQ | ModeSVC
+    | ModeABT | ModeUND | ModeSYS
+    deriving (Show, Eq)
+
+data CPU = CPU
+    { regs    :: IOVector Word32
+    , cpsr    :: IOVector Word32
+    , bankUsr :: IOVector Word32
+    , bankFiq :: IOVector Word32
+    , bankIrq :: IOVector Word32
+    , bankSvc :: IOVector Word32
+    , bankAbt :: IOVector Word32
+    , bankUnd       :: IOVector Word32
+    , spsr          :: IOVector Word32
+    , prevFetchPC   :: IORef Word32
+    , prefetchSlots :: IORef Int
+    , pipeValid     :: IORef Bool
+    , pipeThumb     :: IORef Bool
+    , pipePc        :: IORef Word32
+    , pipeOp0       :: IORef Word32
+    , pipeOp1       :: IORef Word32
+    }
+
+parseMode :: Word32 -> CpuMode
+parseMode flags =
+    case flags .&. 0x1F of
+        0x10 -> ModeUser
+        0x11 -> ModeFIQ
+        0x12 -> ModeIRQ
+        0x13 -> ModeSVC
+        0x17 -> ModeABT
+        0x1B -> ModeUND
+        0x1F -> ModeSYS
+        _    -> ModeSYS
+
+bankIndex :: CpuMode -> Int
+bankIndex = \case
+    ModeFIQ -> 1
+    ModeIRQ -> 2
+    ModeSVC -> 3
+    ModeABT -> 4
+    ModeUND -> 5
+    _       -> 0
+
+newCPU :: IO CPU
+newCPU = do
+    regs    <- MV.replicate 16 0
+    cpsr    <- MV.replicate 1 0x0000001F
+    bankUsr <- MV.replicate 7 0
+    bankFiq <- MV.replicate 7 0
+    bankIrq <- MV.replicate 2 0
+    bankSvc <- MV.replicate 2 0
+    bankAbt <- MV.replicate 2 0
+    bankUnd <- MV.replicate 2 0
+    spsr          <- MV.replicate 6 0
+    prevFetchPC   <- newIORef 0xFFFFFFFF
+    prefetchSlots <- newIORef 0
+    pipeValid     <- newIORef False
+    pipeThumb     <- newIORef False
+    pipePc        <- newIORef 0xFFFFFFFF
+    pipeOp0       <- newIORef 0
+    pipeOp1       <- newIORef 0
+
+    MV.write regs 13 0x03007F00
+    MV.write regs 15 0x08000000
+    MV.write bankUsr 5 0x03007F00
+    MV.write bankIrq 0 0x03007FA0
+    MV.write bankSvc 0 0x03007FE0
+
+    pure CPU { .. }
+
+getReg :: CPU -> Int -> IO Word32
+getReg cpu idx = MV.unsafeRead (regs cpu) idx
+
+setReg :: CPU -> Int -> Word32 -> IO ()
+setReg cpu idx val = MV.unsafeWrite (regs cpu) idx val
+
+writeCPSR :: CPU -> Word32 -> IO ()
+writeCPSR cpu newFlags = do
+    oldFlags <- MV.unsafeRead (cpsr cpu) 0
+    MV.unsafeWrite (cpsr cpu) 0 newFlags
+    switchMode cpu (parseMode oldFlags) (parseMode newFlags)
+
+readRegPipeline :: CPU -> Word32 -> Bool -> Int -> IO Word32
+readRegPipeline cpu pc thumb idx
+    | idx == 15 = pure (pc + if thumb then 4 else 8)
+    | otherwise = getReg cpu idx
+
+readRegStore :: CPU -> Word32 -> Int -> IO Word32
+readRegStore cpu pc idx
+    | idx == 15 = pure (pc + 12)
+    | otherwise = getReg cpu idx
+
+switchMode :: CPU -> CpuMode -> CpuMode -> IO ()
+switchMode cpu oldMode newMode
+    | oldMode == newMode = pure ()
+    | otherwise = do
+        switchFiqBank
+        saveStackLink oldMode
+        loadStackLink newMode
+  where
+    switchFiqBank
+        | oldMode == ModeFIQ && newMode /= ModeFIQ = do
+            forM_ [0..4] $ \i ->
+                MV.read (regs cpu) (8 + i) >>= MV.write (bankFiq cpu) i
+            forM_ [0..4] $ \i ->
+                MV.read (bankUsr cpu) i >>= MV.write (regs cpu) (8 + i)
+
+        | oldMode /= ModeFIQ && newMode == ModeFIQ = do
+            forM_ [0..4] $ \i ->
+                MV.read (regs cpu) (8 + i) >>= MV.write (bankUsr cpu) i
+            forM_ [0..4] $ \i ->
+                MV.read (bankFiq cpu) i >>= MV.write (regs cpu) (8 + i)
+
+        | otherwise = pure ()
+
+    saveStackLink mode =
+        case mode of
+            ModeUser -> saveUser
+            ModeSYS  -> saveUser
+            ModeFIQ  -> saveFiq
+            ModeIRQ  -> savePair (bankIrq cpu)
+            ModeSVC  -> savePair (bankSvc cpu)
+            ModeABT  -> savePair (bankAbt cpu)
+            ModeUND  -> savePair (bankUnd cpu)
+
+    loadStackLink mode =
+        case mode of
+            ModeUser -> loadUser
+            ModeSYS  -> loadUser
+            ModeFIQ  -> loadFiq
+            ModeIRQ  -> loadPair (bankIrq cpu)
+            ModeSVC  -> loadPair (bankSvc cpu)
+            ModeABT  -> loadPair (bankAbt cpu)
+            ModeUND  -> loadPair (bankUnd cpu)
+
+    saveUser = do
+        MV.read (regs cpu) 13 >>= MV.write (bankUsr cpu) 5
+        MV.read (regs cpu) 14 >>= MV.write (bankUsr cpu) 6
+
+    loadUser = do
+        MV.read (bankUsr cpu) 5 >>= MV.write (regs cpu) 13
+        MV.read (bankUsr cpu) 6 >>= MV.write (regs cpu) 14
+
+    saveFiq = do
+        MV.read (regs cpu) 13 >>= MV.write (bankFiq cpu) 5
+        MV.read (regs cpu) 14 >>= MV.write (bankFiq cpu) 6
+
+    loadFiq = do
+        MV.read (bankFiq cpu) 5 >>= MV.write (regs cpu) 13
+        MV.read (bankFiq cpu) 6 >>= MV.write (regs cpu) 14
+
+    savePair bank = do
+        MV.read (regs cpu) 13 >>= MV.write bank 0
+        MV.read (regs cpu) 14 >>= MV.write bank 1
+
+    loadPair bank = do
+        MV.read bank 0 >>= MV.write (regs cpu) 13
+        MV.read bank 1 >>= MV.write (regs cpu) 14
+
+
+triggerIRQ :: CPU -> IO ()
+triggerIRQ cpu = do
+    flags <- MV.unsafeRead (cpsr cpu) 0
+    if testBit flags 7
+        then pure ()
+        else do
+            pc <- getReg cpu 15
+            MV.write (spsr cpu) 2 flags
+            let irqFlags = (flags .&. complement 0x3F) .|. 0x92
+            writeCPSR cpu irqFlags
+            setReg cpu 14 (pc + 4)
+            setReg cpu 15 0x00000018
+
+checkCondition :: Word32 -> Condition -> Bool
+checkCondition flags cond =
+    case cond of
+        CondEQ -> z
+        CondNE -> not z
+        CondCS -> c
+        CondCC -> not c
+        CondMI -> n
+        CondPL -> not n
+        CondVS -> v
+        CondVC -> not v
+        CondHI -> c && not z
+        CondLS -> not c || z
+        CondGE -> n == v
+        CondLT -> n /= v
+        CondGT -> not z && n == v
+        CondLE -> z || n /= v
+        CondAL -> True
+        CondNV -> False
+  where
+    n = testBit flags 31
+    z = testBit flags 30
+    c = testBit flags 29
+    v = testBit flags 28
+
+
+stepCPU :: CPU -> Bus -> IO (Bool, Int)
+stepCPU cpu bus = do
+    isHalted <- readIORef (halted bus)
+    if isHalted
+        then pure (True, 1)
+        else do
+            flags0 <- MV.unsafeRead (cpsr cpu) 0
+            when (not (testBit flags0 7)) $ do
+                imeB <- MV.unsafeRead (ioRegs bus) 0x208
+                when (testBit imeB 0) $ do
+                    ifL <- MV.unsafeRead (ioRegs bus) 0x202
+                    ifH <- MV.unsafeRead (ioRegs bus) 0x203
+                    when ((ifL .|. ifH) /= 0) $ do
+                        ieL <- MV.unsafeRead (ioRegs bus) 0x200
+                        ieH <- MV.unsafeRead (ioRegs bus) 0x201
+                        when (((ieL .&. ifL) .|. (ieH .&. ifH)) /= 0) $ triggerIRQ cpu
+            pc <- getReg cpu 15
+            flags <- MV.unsafeRead (cpsr cpu) 0
+            let isThumb = testBit flags 5
+                stepBytes = if isThumb then 2 else 4 :: Word32
+                region = fromIntegral (pc `shiftR` 24) :: Int
+            prevPc <- readIORef (prevFetchPC cpu)
+            pfSlots <- readIORef (prefetchSlots cpu)
+            let isSeq = pc == prevPc + stepBytes
+            writeIORef (prevFetchPC cpu) pc
+
+            (fetchWait, pfAfterFetch, sWaitVal) <-
+                if region >= 0x08 && region <= 0x0D
+                    then do
+                        let rIdx = region .&. 7
+                        nW   <- MV.unsafeRead (waitStates bus) rIdx
+                        sW   <- MV.unsafeRead (waitStates bus) (rIdx + 8)
+                        pfEn <- MV.unsafeRead (waitStates bus) 16
+                        if isSeq && pfEn == 1 && pfSlots > 0
+                            then if isThumb
+                                then pure (0, pfSlots - 1, sW)
+                                else if pfSlots >= 2
+                                    then pure (0, pfSlots - 2, sW)
+                                    else pure (sW, 0, sW)
+                            else if isSeq
+                                then pure (if isThumb then sW else sW * 2, 0, sW)
+                                else pure (nW + (if isThumb then 0 else sW), 0, sW)
+                    else if region == 0x02
+                        then pure (if isThumb then 2 else 5, 0, 1)
+                        else pure (0, 0, 1)
+
+            let finishCycles baseCyc = do
+                    when (region >= 0x08 && region <= 0x0D) $ do
+                        pfEn <- MV.unsafeRead (waitStates bus) 16
+                        if pfEn == 1
+                            then do
+                                let internal = max 0 (baseCyc - 1)
+                                    gained   = internal `div` max 1 sWaitVal
+                                writeIORef (prefetchSlots cpu) (min 8 (pfAfterFetch + gained))
+                            else writeIORef (prefetchSlots cpu) 0
+                    pure (baseCyc + fetchWait)
+
+            let fetchStage addr =
+                    if isThumb
+                        then fromIntegral <$> read16 bus addr
+                        else read32 bus addr
+
+            pVal <- readIORef (pipeValid cpu)
+            pThm <- readIORef (pipeThumb cpu)
+            pAddr <- readIORef (pipePc cpu)
+            (opcode, refillExtra) <-
+                if pVal && pThm == isThumb && pAddr == pc
+                    then do
+                        op0 <- readIORef (pipeOp0 cpu)
+                        op1 <- readIORef (pipeOp1 cpu)
+                        op2 <- fetchStage (pc + stepBytes * 2)
+                        writeIORef (pipePc cpu) (pc + stepBytes)
+                        writeIORef (pipeOp0 cpu) op1
+                        writeIORef (pipeOp1 cpu) op2
+                        pure (op0, 0)
+                    else do
+                        op0 <- fetchStage pc
+                        op1 <- fetchStage (pc + stepBytes)
+                        op2 <- fetchStage (pc + stepBytes * 2)
+                        writeIORef (pipeValid cpu) True
+                        writeIORef (pipeThumb cpu) isThumb
+                        writeIORef (pipePc cpu) (pc + stepBytes)
+                        writeIORef (pipeOp0 cpu) op1
+                        writeIORef (pipeOp1 cpu) op2
+                        pure (op0, 2)
+
+            if isThumb
+                then do
+                    let op16 = fromIntegral opcode :: Word16
+                        op32 = fromIntegral op16 .|. (fromIntegral op16 `shiftL` 16)
+                    writeIORef (lastOpcode bus) op32
+                    let instruction = decodeThumb op16
+                    ok <- executeInstruction cpu bus pc True instruction
+                    if ok
+                        then do
+                            tot <- finishCycles (estimateInstructionCycles instruction + refillExtra)
+                            pure (True, tot)
+                        else pure (False, 0)
+                else do
+                    writeIORef (lastOpcode bus) opcode
+                    let condition =
+                            decodeCondition
+                                (fromIntegral ((opcode `shiftR` 28) .&. 0xF))
+                    if checkCondition flags condition
+                        then do
+                            let instruction = decodeArm opcode
+                            ok <- executeInstruction cpu bus pc False instruction
+                            if ok
+                                then do
+                                    tot <- finishCycles (estimateInstructionCycles instruction + refillExtra)
+                                    pure (True, tot)
+                                else pure (False, 0)
+                        else do
+                            setReg cpu 15 (pc + 4)
+                            tot <- finishCycles (1 + refillExtra)
+                            pure (True, tot)
+
+estimateInstructionCycles :: Instruction -> Int
+estimateInstructionCycles instruction =
+    case instruction of
+        Alu _ _ _ _ _ -> 1
+
+        LoadStore load _ _ _ _ _ _ _ ->
+            if load then 3 else 2
+
+        BlockTransfer load _ mask _ _ ->
+            1 + popCount mask
+                + if load then 1 else 0
+
+        Branch _ _ _ -> 3
+        BranchExchange _ -> 3
+
+        Multiply _ _ _ _ _ _ _ -> 2
+        MultiplyLong _ _ _ _ _ _ _ -> 3
+
+        MRS _ _ -> 1
+        MSR _ _ _ -> 1
+        SWI _ -> 3
+
+        BLHigh _ -> 3
+        BLLow _ -> 3
+
+        AddSP _ _ -> 1
+        AddPCSP _ _ _ -> 1
+
+        Swap _ _ _ _ -> 4
+
+        Unknown _ -> 0
+
+evalOperand
+    :: CPU
+    -> Word32
+    -> Bool
+    -> Word32
+    -> Operand
+    -> IO (Word32, Bool)
+evalOperand cpu pc thumb flags operand =
+    case operand of
+        Immediate value carry ->
+            pure (value, maybe (testBit flags 29) id carry)
+
+        Register idx -> do
+            value <- readRegPipeline cpu pc thumb idx
+            pure (value, testBit flags 29)
+
+        ShiftedRegister rm stype amount -> do
+            value <- readRegPipeline cpu pc thumb rm
+            pure (barrelShiftImm stype value amount (testBit flags 29))
+
+        RegisterShiftedRegister rm stype rs -> do
+            value <- readRegPipeline cpu pc thumb rm
+            shiftReg <- getReg cpu rs
+            let amount = fromIntegral (shiftReg .&. 0xFF) :: Int
+                oldC = testBit flags 29
+            pure (shiftRegister value stype amount oldC)
+
+shiftRegister :: Word32 -> ShiftType -> Int -> Bool -> (Word32, Bool)
+shiftRegister value stype amount oldC
+    | amount == 0 = (value, oldC)
+    | otherwise =
+        case stype of
+            ShiftLSL
+                | amount < 32 ->
+                    (value `shiftL` amount, testBit value (32 - amount))
+                | amount == 32 -> (0, testBit value 0)
+                | otherwise -> (0, False)
+
+            ShiftLSR
+                | amount < 32 ->
+                    (value `shiftR` amount, testBit value (amount - 1))
+                | amount == 32 -> (0, testBit value 31)
+                | otherwise -> (0, False)
+
+            ShiftASR
+                | amount < 32 ->
+                    ( fromIntegral ((fromIntegral value :: Int32) `shiftR` amount)
+                    , testBit value (amount - 1)
+                    )
+                | otherwise ->
+                    let sign = testBit value 31
+                    in (if sign then 0xFFFFFFFF else 0, sign)
+
+            ShiftROR ->
+                let effective = amount .&. 31
+                    result = value `rotateR` effective
+                in (result, testBit result 31)
+
+executeInstruction :: CPU -> Bus -> Word32 -> Bool -> Instruction -> IO Bool
+executeInstruction cpu bus pc thumb instruction =
+    case instruction of
+        Alu op rd lhs rhs setFlags ->
+            executeAlu cpu pc thumb op rd lhs rhs setFlags
+
+        LoadStore load transferWidth baseReg dest offsetOperand pre add wb ->
+            executeLoadStore cpu bus pc thumb
+                load transferWidth baseReg dest offsetOperand pre add wb
+
+        BlockTransfer load base mask mode wb ->
+            executeBlockTransfer cpu bus pc thumb load base mask mode wb
+
+        Branch condition offset link -> do
+            flags <- MV.unsafeRead (cpsr cpu) 0
+            if checkCondition flags condition
+                then do
+                    when link $
+                        setReg cpu 14 (pc + if thumb then 2 else 4)
+                    let pipeline = pc + if thumb then 4 else 8
+                        target = fromIntegral
+                            ((fromIntegral pipeline :: Int32) + offset)
+                    setReg cpu 15
+                        (if thumb then target .&. complement 1
+                                  else target .&. complement 3)
+                else
+                    setReg cpu 15 (pc + if thumb then 2 else 4)
+            pure True
+
+        BranchExchange rm -> do
+            target <- readRegPipeline cpu pc thumb rm
+            flags <- MV.unsafeRead (cpsr cpu) 0
+            if testBit target 0
+                then do
+                    writeCPSR cpu (setBit flags 5)
+                    setReg cpu 15 (target .&. complement 1)
+                else do
+                    writeCPSR cpu (clearBit flags 5)
+                    setReg cpu 15 (target .&. complement 3)
+            pure True
+
+        Multiply _signed accumulate setFlags rd rn rs rm -> do
+            a <- getReg cpu rm
+            b <- getReg cpu rs
+            acc <- if accumulate then getReg cpu rn else pure 0
+            let result = a * b + acc
+            setReg cpu rd result
+            when setFlags $ do
+                flags <- MV.unsafeRead (cpsr cpu) 0
+                let next =
+                        (flags .&. complement 0xC0000000)
+                        .|. (if testBit result 31 then 0x80000000 else 0)
+                        .|. (if result == 0 then 0x40000000 else 0)
+                writeCPSR cpu next
+            setReg cpu 15 (pc + if thumb then 2 else 4)
+            pure True
+
+        MultiplyLong signed accumulate setFlags rdHi rdLo rs rm -> do
+            a <- getReg cpu rm
+            b <- getReg cpu rs
+            oldHi <- getReg cpu rdHi
+            oldLo <- getReg cpu rdLo
+
+            let toSigned x = toInteger (fromIntegral x :: Int32)
+                productValue =
+                    if signed
+                        then toSigned a * toSigned b
+                        else toInteger a * toInteger b
+                oldValue =
+                    (toInteger oldHi `shiftL` 32) .|. toInteger oldLo
+                result =
+                    if accumulate then productValue + oldValue
+                                  else productValue
+                mask64 = (1 `shiftL` 64) - 1
+                result64 = result .&. mask64
+                lo = fromInteger (result64 .&. 0xFFFFFFFF)
+                hi = fromInteger ((result64 `shiftR` 32) .&. 0xFFFFFFFF)
+
+            setReg cpu rdLo lo
+            setReg cpu rdHi hi
+            when setFlags $ do
+                flags <- MV.unsafeRead (cpsr cpu) 0
+                let next =
+                        (flags .&. complement 0xC0000000)
+                        .|. (if testBit hi 31 then 0x80000000 else 0)
+                        .|. (if hi == 0 && lo == 0 then 0x40000000 else 0)
+                writeCPSR cpu next
+            setReg cpu 15 (pc + if thumb then 2 else 4)
+            pure True
+
+        MRS useSPSR rd -> do
+            flags <- MV.unsafeRead (cpsr cpu) 0
+            value <-
+                if useSPSR
+                    then MV.read (spsr cpu) (bankIndex (parseMode flags))
+                    else pure flags
+            setReg cpu rd value
+            setReg cpu 15 (pc + 4)
+            pure True
+
+        MSR useSPSR mask rm -> do
+            value <- getReg cpu rm
+            flags <- MV.unsafeRead (cpsr cpu) 0
+            if useSPSR
+                then do
+                    let idx = bankIndex (parseMode flags)
+                    old <- MV.read (spsr cpu) idx
+                    MV.write (spsr cpu) idx
+                        ((old .&. complement mask) .|. (value .&. mask))
+                else
+                    writeCPSR cpu
+                        ((flags .&. complement mask) .|. (value .&. mask))
+            setReg cpu 15 (pc + 4)
+            pure True
+
+        SWI raw -> do
+            let num =
+                    if thumb
+                        then fromIntegral (raw .&. 0xFF)
+                        else fromIntegral ((raw `shiftR` 16) .&. 0xFF)
+            executeSwi cpu bus pc (if thumb then 2 else 4) num
+            pure True
+
+        BLHigh upper -> do
+            let base =
+                    fromIntegral
+                        ((fromIntegral (pc + 4) :: Int32) + upper)
+            setReg cpu 14 base
+            setReg cpu 15 (pc + 2)
+            pure True
+
+        BLLow lower -> do
+            lr <- getReg cpu 14
+            let target = lr + lower
+            setReg cpu 14 ((pc + 2) .|. 1)
+            setReg cpu 15 (target .&. complement 1)
+            pure True
+
+        AddSP isSub amount -> do
+            sp <- getReg cpu 13
+            setReg cpu 13
+                (if isSub then sp - amount else sp + amount)
+            setReg cpu 15 (pc + 2)
+            pure True
+
+        AddPCSP useSp rd amount -> do
+            base <-
+                if useSp
+                    then getReg cpu 13
+                    else pure ((pc + 4) .&. complement 3)
+            setReg cpu rd (base + amount)
+            setReg cpu 15 (pc + 2)
+            pure True
+
+        Swap isByte rn rd rm -> do
+            addr <- readRegPipeline cpu pc thumb rn
+            src  <- readRegPipeline cpu pc thumb rm
+            if isByte
+                then do
+                    old <- fromIntegral <$> read8 bus addr
+                    write8 bus addr (fromIntegral src)
+                    setReg cpu rd old
+                else do
+                    raw <- read32 bus addr
+                    let rot = fromIntegral (addr .&. 3) * 8
+                    write32 bus addr src
+                    setReg cpu rd (raw `rotateR` rot)
+            setReg cpu 15 (pc + 4)
+            pure True
+
+        Unknown word -> do
+            putStrLn
+                ( (if thumb then "Unimplemented THUMB at 0x"
+                            else "Unimplemented ARM at 0x")
+                  <> showHexWord pc <> ": 0x" <> showHexWord word
+                )
+            pure False
+
+executeAlu
+    :: CPU -> Word32 -> Bool
+    -> AluOp -> Int -> Operand -> Operand -> Bool
+    -> IO Bool
+executeAlu cpu pc thumb op rd lhs rhs setFlags = do
+    flags <- MV.unsafeRead (cpsr cpu) 0
+    (a, _) <- evalOperand cpu pc thumb flags lhs
+    (b, shiftCarry) <- evalOperand cpu pc thumb flags rhs
+    let (result, nextFlags) = evalAlu op a b shiftCarry flags
+
+    case result of
+        Nothing -> do
+            when setFlags (writeCPSR cpu nextFlags)
+            setReg cpu 15 (pc + if thumb then 2 else 4)
+
+        Just value
+            | rd == 15 -> do
+                newThumb <- if setFlags && not thumb
+                    then do
+                        let idx = bankIndex (parseMode flags)
+                        restored <- if idx /= 0
+                            then MV.read (spsr cpu) idx
+                            else pure nextFlags
+                        writeCPSR cpu restored
+                        pure (testBit restored 5)
+                    else pure thumb
+
+                setReg cpu 15
+                    (if newThumb then value .&. complement 1
+                                 else value .&. complement 3)
+
+            | otherwise -> do
+                setReg cpu rd value
+                when setFlags (writeCPSR cpu nextFlags)
+                setReg cpu 15 (pc + if thumb then 2 else 4)
+
+    pure True
+
+executeLoadStore
+    :: CPU -> Bus -> Word32 -> Bool
+    -> Bool -> Width -> Int -> Int -> Operand -> Bool -> Bool -> Bool
+    -> IO Bool
+executeLoadStore cpu bus pc thumb load transferWidth baseReg dest
+        offsetOperand preIndex addOffset writeBack = do
+    flags <- MV.unsafeRead (cpsr cpu) 0
+    base0 <- readRegPipeline cpu pc thumb baseReg
+    let base =
+            if thumb && baseReg == 15
+                then base0 .&. complement 3
+                else base0
+    (offsetValue, _) <- evalOperand cpu pc thumb flags offsetOperand
+
+    let indexed =
+            if addOffset then base + offsetValue
+                         else base - offsetValue
+        address = if preIndex then indexed else base
+        shouldWriteBack = not preIndex || writeBack
+
+    if load
+        then do
+            value <- case transferWidth of
+                Byte ->
+                    fromIntegral <$> read8 bus address
+
+                Halfword -> do
+                    raw <- fromIntegral <$> read16 bus address
+                    pure (if testBit address 0 then raw `rotateR` 8 else raw)
+
+                Word -> do
+                    raw <- read32 bus address
+                    pure (raw `rotateR` (fromIntegral (address .&. 3) * 8))
+
+                SignedByte -> do
+                    raw <- read8 bus address
+                    pure (fromIntegral (fromIntegral (fromIntegral raw :: Int8) :: Int32))
+
+                SignedHalfword ->
+                    if testBit address 0
+                        then do
+                            raw <- read8 bus address
+                            pure (fromIntegral (fromIntegral (fromIntegral raw :: Int8) :: Int32))
+                        else do
+                            raw <- read16 bus address
+                            pure (fromIntegral (fromIntegral (fromIntegral raw :: Int16) :: Int32))
+
+            if dest == 15
+                then setReg cpu 15
+                    (if thumb then value .&. complement 1
+                              else value .&. complement 3)
+                else setReg cpu dest value
+
+        else do
+            value <- readRegStore cpu pc dest
+            case transferWidth of
+                Byte -> write8 bus address (fromIntegral value)
+                Halfword -> write16 bus address (fromIntegral value)
+                Word -> write32 bus address value
+                SignedByte -> write8 bus address (fromIntegral value)
+                SignedHalfword -> write16 bus address (fromIntegral value)
+
+    when (shouldWriteBack && not (load && dest == baseReg)) $
+        setReg cpu baseReg indexed
+
+    unlessLoadPc
+    pure True
+  where
+    unlessLoadPc =
+        if load && dest == 15
+            then pure ()
+            else setReg cpu 15 (pc + if thumb then 2 else 4)
+
+executeBlockTransfer
+    :: CPU -> Bus -> Word32 -> Bool
+    -> Bool -> Int -> Word16 -> AddressMode -> Bool
+    -> IO Bool
+executeBlockTransfer cpu bus pc thumb load baseReg regList mode writeBack = do
+    base <- getReg cpu baseReg
+    let isEmpty   = regList == 0
+        effMask   = if isEmpty then 0x8000 else regList
+        count     = fromIntegral (popCount effMask) :: Word32
+        totalSize = if isEmpty then 0x40 else count * 4
+        startAddress =
+            case mode of
+                IncrementAfter  -> base
+                IncrementBefore -> base + 4
+                DecrementAfter  -> base - totalSize + 4
+                DecrementBefore -> base - totalSize
+        finalBase =
+            case mode of
+                IncrementAfter  -> base + totalSize
+                IncrementBefore -> base + totalSize
+                DecrementAfter  -> base - totalSize
+                DecrementBefore -> base - totalSize
+
+        transfer _ [] = pure ()
+        transfer address (reg:rest)
+            | testBit effMask reg = do
+                if load
+                    then do
+                        value <- read32 bus address
+                        if reg == 15
+                            then setReg cpu 15
+                                (if thumb then value .&. complement 1
+                                          else value .&. complement 3)
+                            else setReg cpu reg value
+                    else do
+                        value <- readRegStore cpu pc reg
+                        write32 bus address value
+                transfer (address + 4) rest
+            | otherwise = transfer address rest
+
+    transfer startAddress [0..15]
+
+    when (writeBack && not (load && testBit effMask baseReg)) $
+        setReg cpu baseReg finalBase
+
+    if load && testBit effMask 15
+        then pure ()
+        else setReg cpu 15 (pc + if thumb then 2 else 4)
+
+    pure True
+
+showHexWord :: Word32 -> String
+showHexWord 0 = "0"
+showHexWord value = reverse (go value)
+  where
+    go 0 = ""
+    go n =
+        let digit = fromIntegral (n .&. 0xF)
+            char =
+                if digit < 10
+                    then toEnum (fromEnum '0' + digit)
+                    else toEnum (fromEnum 'a' + digit - 10)
+        in char : go (n `shiftR` 4)
+
+executeSwi :: CPU -> Bus -> Word32 -> Word32 -> Word8 -> IO ()
+executeSwi cpu bus pc instrLen num = do
+    let nextPc = pc + instrLen
+    case num of
+        -- SoftReset
+        0x00 -> setReg cpu 15 0x08000000
+
+        -- RegisterRamReset
+        0x01 -> do
+            flags <- getReg cpu 0
+            resetRam bus (fromIntegral flags)
+            setReg cpu 15 nextPc
+
+        -- Halt
+        0x02 -> do
+            writeIORef (halted bus) True
+            setReg cpu 15 nextPc
+
+        -- IntrWait
+        0x04 -> do
+            discard <- getReg cpu 0
+            mask <- fromIntegral <$> getReg cpu 1 :: IO Word16
+            biosIf <- read16 bus 0x03007FF8
+            when (discard /= 0) $
+                write16 bus 0x03007FF8 (biosIf .&. complement mask)
+            curBiosIf <- read16 bus 0x03007FF8
+            if (curBiosIf .&. mask) /= 0
+                then do
+                    write16 bus 0x03007FF8 (curBiosIf .&. complement mask)
+                    setReg cpu 15 nextPc
+                else do
+                    setReg cpu 0 0
+                    flags <- MV.unsafeRead (cpsr cpu) 0
+                    writeCPSR cpu (clearBit flags 7)
+                    write16 bus 0x04000208 1
+                    writeIORef (halted bus) True
+
+        -- VBlankIntrWait
+        0x05 -> do
+            setReg cpu 0 1
+            setReg cpu 1 1
+            executeSwi cpu bus pc instrLen 0x04
+
+        -- Div
+        0x06 -> do
+            numerator <- fromIntegral <$> getReg cpu 0 :: IO Int32
+            denominator <- fromIntegral <$> getReg cpu 1 :: IO Int32
+            if denominator /= 0
+                then do
+                    let quotient = numerator `quot` denominator
+                        remainder = numerator `rem` denominator
+                    setReg cpu 0 (fromIntegral quotient)
+                    setReg cpu 1 (fromIntegral remainder)
+                    setReg cpu 3 (fromIntegral (abs quotient))
+                else pure ()
+            setReg cpu 15 nextPc
+
+        -- DivArm
+        0x07 -> do
+            denominator <- fromIntegral <$> getReg cpu 0 :: IO Int32
+            numerator <- fromIntegral <$> getReg cpu 1 :: IO Int32
+            if denominator /= 0
+                then do
+                    let quotient = numerator `quot` denominator
+                        remainder = numerator `rem` denominator
+                    setReg cpu 0 (fromIntegral quotient)
+                    setReg cpu 1 (fromIntegral remainder)
+                    setReg cpu 3 (fromIntegral (abs quotient))
+                else pure ()
+            setReg cpu 15 nextPc
+
+        -- Sqrt
+        0x08 -> do
+            value <- getReg cpu 0
+            let root = floor (sqrt (fromIntegral value :: Double)) :: Word32
+            setReg cpu 0 root
+            setReg cpu 15 nextPc
+
+        -- CpuSet
+        0x0B -> do
+            src <- getReg cpu 0
+            dst <- getReg cpu 1
+            ctrl <- getReg cpu 2
+            let count = ctrl .&. 0x1FFFFF
+                fixedSrc = testBit ctrl 24
+                is32Bit = testBit ctrl 26
+                step = if is32Bit then 4 else 2
+            when (count > 0) $
+                forM_ [0 .. count - 1] $ \i -> do
+                    let srcAddress = if fixedSrc then src else src + i * step
+                        dstAddress = dst + i * step
+                    if is32Bit
+                        then read32 bus srcAddress >>= write32 bus dstAddress
+                        else read16 bus srcAddress >>= write16 bus dstAddress
+            setReg cpu 15 nextPc
+
+        -- CpuFastSet
+        0x0C -> do
+            src <- getReg cpu 0
+            dst <- getReg cpu 1
+            ctrl <- getReg cpu 2
+            let count = (ctrl .&. 0x1FFFFF) .&. complement 7
+                fixedSrc = testBit ctrl 24
+            when (count > 0) $
+                forM_ [0 .. count - 1] $ \i -> do
+                    let srcAddress = if fixedSrc then src else src + i * 4
+                        dstAddress = dst + i * 4
+                    read32 bus srcAddress >>= write32 bus dstAddress
+            setReg cpu 15 nextPc
+
+        -- BgAffineSet
+        0x0E -> do
+            src <- getReg cpu 0
+            dst <- getReg cpu 1
+            count <- getReg cpu 2
+            when (count > 0) $
+                forM_ [0 .. count - 1] $ \i -> do
+                    let s = src + i * 20
+                        d = dst + i * 16
+                    origX <- fromIntegral <$> read32 bus s :: IO Int32
+                    origY <- fromIntegral <$> read32 bus (s + 4) :: IO Int32
+                    dispX <- fromIntegral <$> read16 bus (s + 8) :: IO Int16
+                    dispY <- fromIntegral <$> read16 bus (s + 10) :: IO Int16
+                    sxRaw <- fromIntegral <$> read16 bus (s + 12) :: IO Int16
+                    syRaw <- fromIntegral <$> read16 bus (s + 14) :: IO Int16
+                    theta <- read16 bus (s + 16)
+                    let sx = fromIntegral sxRaw / 256.0 :: Double
+                        sy = fromIntegral syRaw / 256.0 :: Double
+                        radians = (fromIntegral theta / 65536.0) * 2.0 * pi
+                        pa = round (sx * cos radians * 256.0) :: Int16
+                        pb = round (negate sx * sin radians * 256.0) :: Int16
+                        pcValue = round (sy * sin radians * 256.0) :: Int16
+                        pd = round (sy * cos radians * 256.0) :: Int16
+                        dx = fromIntegral dispX :: Int32
+                        dy = fromIntegral dispY :: Int32
+                        startX = origX - (fromIntegral pa * dx + fromIntegral pb * dy)
+                        startY = origY - (fromIntegral pcValue * dx + fromIntegral pd * dy)
+                    write16 bus d (fromIntegral pa)
+                    write16 bus (d + 2) (fromIntegral pb)
+                    write16 bus (d + 4) (fromIntegral pcValue)
+                    write16 bus (d + 6) (fromIntegral pd)
+                    write32 bus (d + 8) (fromIntegral startX)
+                    write32 bus (d + 12) (fromIntegral startY)
+            setReg cpu 15 nextPc
+
+        -- ObjAffineSet
+        0x0F -> do
+            src <- getReg cpu 0
+            dst <- getReg cpu 1
+            count <- getReg cpu 2
+            stride <- getReg cpu 3
+            when (count > 0) $
+                forM_ [0 .. count - 1] $ \i -> do
+                    let s = src + i * 8
+                        d = dst + i * stride * 4
+                    sxRaw <- fromIntegral <$> read16 bus s :: IO Int16
+                    syRaw <- fromIntegral <$> read16 bus (s + 2) :: IO Int16
+                    theta <- read16 bus (s + 4)
+                    let sx = fromIntegral sxRaw / 256.0 :: Double
+                        sy = fromIntegral syRaw / 256.0 :: Double
+                        radians = (fromIntegral theta / 65536.0) * 2.0 * pi
+                        pa = round (sx * cos radians * 256.0) :: Int16
+                        pb = round (negate sx * sin radians * 256.0) :: Int16
+                        pcValue = round (sy * sin radians * 256.0) :: Int16
+                        pd = round (sy * cos radians * 256.0) :: Int16
+                    write16 bus d (fromIntegral pa)
+                    write16 bus (d + stride) (fromIntegral pb)
+                    write16 bus (d + stride * 2) (fromIntegral pcValue)
+                    write16 bus (d + stride * 3) (fromIntegral pd)
+            setReg cpu 15 nextPc
+
+        -- SoundBias
+        0x19 -> do
+            level <- getReg cpu 0
+            let target = if level == 0 then 0x0000 else 0x0200 :: Word16
+            write16 bus 0x04000088 target
+            setReg cpu 15 nextPc
+
+        -- ArcTan (0x09) & ArcTan2 (0x0A)
+        0x09 -> do
+            tanVal <- fromIntegral <$> getReg cpu 0 :: IO Int16
+            let rad = atan (fromIntegral tanVal / 16384.0 :: Double)
+                res = round ((rad / (2.0 * pi)) * 65536.0) :: Int16
+            setReg cpu 0 (fromIntegral res)
+            setReg cpu 15 nextPc
+
+        0x0A -> do
+            xVal <- fromIntegral <$> getReg cpu 0 :: IO Int16
+            yVal <- fromIntegral <$> getReg cpu 1 :: IO Int16
+            let rad = atan2 (fromIntegral yVal :: Double) (fromIntegral xVal :: Double)
+                res = round ((rad / (2.0 * pi)) * 65536.0) :: Word16
+            setReg cpu 0 (fromIntegral res)
+            setReg cpu 15 nextPc
+
+        -- MidiKey2Freq
+        0x1F -> do
+            waveAddr <- getReg cpu 0
+            mk       <- getReg cpu 1
+            fp       <- getReg cpu 2
+            freq     <- read32 bus (waveAddr + 4)
+            let semitones = ((fromIntegral mk - 180.0) + (fromIntegral fp / 256.0)) / 12.0 :: Double
+                scaled    = (fromIntegral freq :: Double) * (2.0 ** semitones)
+            setReg cpu 0 (truncate scaled :: Word32)
+            setReg cpu 15 nextPc
+
+        -- GetBiosChecksum
+        0x0D -> do
+            setReg cpu 0 0xBAAE187F
+            setReg cpu 15 nextPc
+
+        -- LZ77UnCompWram / LZ77UnCompVram
+        0x11 -> do
+            src <- getReg cpu 0
+            dst <- getReg cpu 1
+            lz77Decompress bus src dst False
+            setReg cpu 15 nextPc
+
+        0x12 -> do
+            src <- getReg cpu 0
+            dst <- getReg cpu 1
+            lz77Decompress bus src dst True
+            setReg cpu 15 nextPc
+
+        -- HuffUnComp
+        0x13 -> do
+            src <- getReg cpu 0
+            dst <- getReg cpu 1
+            huffDecompress bus src dst
+            setReg cpu 15 nextPc
+
+        -- RLUnCompWram / RLUnCompVram
+        0x14 -> do
+            src <- getReg cpu 0
+            dst <- getReg cpu 1
+            rlDecompress bus src dst False
+            setReg cpu 15 nextPc
+
+        0x15 -> do
+            src <- getReg cpu 0
+            dst <- getReg cpu 1
+            rlDecompress bus src dst True
+            setReg cpu 15 nextPc
+
+        -- Diff8bitUnFilterWram / Diff8bitUnFilterVram / Diff16bitUnFilter
+        0x16 -> do
+            src <- getReg cpu 0
+            dst <- getReg cpu 1
+            diff8Unfilter bus src dst False
+            setReg cpu 15 nextPc
+
+        0x17 -> do
+            src <- getReg cpu 0
+            dst <- getReg cpu 1
+            diff8Unfilter bus src dst True
+            setReg cpu 15 nextPc
+
+        0x18 -> do
+            src <- getReg cpu 0
+            dst <- getReg cpu 1
+            diff16Unfilter bus src dst
+            setReg cpu 15 nextPc
+
+        _ -> do
+            putStrLn ("Unimplemented SWI 0x" <> showHexWord (fromIntegral num) <> " at PC=0x" <> showHexWord pc)
+            setReg cpu 15 nextPc
+
+lz77Decompress :: Bus -> Word32 -> Word32 -> Bool -> IO ()
+lz77Decompress bus src0 dst0 isVram16 = do
+    header <- read32 bus src0
+    let totalLen = header `shiftR` 8
+        endDst = dst0 + totalLen
+
+        go :: Word32 -> Word32 -> Int -> Word8 -> IO ()
+        go src dst bitsLeft flags
+            | dst >= endDst = pure ()
+            | bitsLeft == 0 = do
+                newFlags <- read8 bus src
+                go (src + 1) dst 8 newFlags
+            | otherwise = do
+                let bitIdx = bitsLeft - 1
+                if not (testBit flags bitIdx)
+                    then do
+                        byte <- read8 bus src
+                        writeLzByte dst byte
+                        go (src + 1) (dst + 1) bitIdx flags
+                    else do
+                        b1 <- read8 bus src
+                        b2 <- read8 bus (src + 1)
+                        let copyLen = fromIntegral (b1 `shiftR` 4) + 3 :: Word32
+                            displacement =
+                                ((fromIntegral (b1 .&. 0x0F) `shiftL` 8)
+                                    .|. fromIntegral b2) + 1 :: Word32
+                            actual = min copyLen (endDst - dst)
+                        forM_ [0 .. actual - 1] $ \i -> do
+                            byte <- read8 bus (dst - displacement + i)
+                            writeLzByte (dst + i) byte
+                        go (src + 2) (dst + actual) bitIdx flags
+
+        writeLzByte :: Word32 -> Word8 -> IO ()
+        writeLzByte address byte
+            | isVram16 && (address `shiftR` 24) == 0x06 = do
+                let rawOffset = fromIntegral (address .&. 0x1FFFF)
+                    offset =
+                        if rawOffset >= 0x18000
+                            then rawOffset - 0x8000
+                            else rawOffset
+                MV.write (vram bus) offset byte
+            | otherwise = write8 bus address byte
+
+    go (src0 + 4) dst0 0 0
+
+
+writeDecompByte :: Bus -> Bool -> Word32 -> Word8 -> IO ()
+writeDecompByte bus isVram16 address byte
+    | isVram16 && (address `shiftR` 24) == 0x06 = do
+        let rawOffset = fromIntegral (address .&. 0x1FFFF)
+            offset = if rawOffset >= 0x18000 then rawOffset - 0x8000 else rawOffset
+        MV.write (vram bus) offset byte
+    | otherwise = write8 bus address byte
+
+rlDecompress :: Bus -> Word32 -> Word32 -> Bool -> IO ()
+rlDecompress bus src0 dst0 isVram16 = do
+    header <- read32 bus src0
+    let totalLen = header `shiftR` 8
+        endDst   = dst0 + totalLen
+        go src dst
+            | dst >= endDst = pure ()
+            | otherwise = do
+                flag <- read8 bus src
+                if testBit flag 7
+                    then do
+                        let runLen = min (fromIntegral (flag .&. 0x7F) + 3 :: Word32) (endDst - dst)
+                        val <- read8 bus (src + 1)
+                        forM_ [0 .. runLen - 1] $ \i ->
+                            writeDecompByte bus isVram16 (dst + i) val
+                        go (src + 2) (dst + runLen)
+                    else do
+                        let runLen = min (fromIntegral (flag .&. 0x7F) + 1 :: Word32) (endDst - dst)
+                        forM_ [0 .. runLen - 1] $ \i -> do
+                            val <- read8 bus (src + 1 + i)
+                            writeDecompByte bus isVram16 (dst + i) val
+                        go (src + 1 + runLen) (dst + runLen)
+    go (src0 + 4) dst0
+
+diff8Unfilter :: Bus -> Word32 -> Word32 -> Bool -> IO ()
+diff8Unfilter bus src0 dst0 isVram16 = do
+    header <- read32 bus src0
+    let totalLen = header `shiftR` 8
+        go i acc
+            | i >= totalLen = pure ()
+            | otherwise = do
+                d <- read8 bus (src0 + 4 + i)
+                let next = acc + d
+                writeDecompByte bus isVram16 (dst0 + i) next
+                go (i + 1) next
+    when (totalLen > 0) $ do
+        first <- read8 bus (src0 + 4)
+        writeDecompByte bus isVram16 dst0 first
+        go 1 first
+
+diff16Unfilter :: Bus -> Word32 -> Word32 -> IO ()
+diff16Unfilter bus src0 dst0 = do
+    header <- read32 bus src0
+    let totalLen = header `shiftR` 8
+        go off acc
+            | off >= totalLen = pure ()
+            | otherwise = do
+                d <- read16 bus (src0 + 4 + off)
+                let next = acc + d
+                write16 bus (dst0 + off) next
+                go (off + 2) next
+    when (totalLen >= 2) $ do
+        first <- read16 bus (src0 + 4)
+        write16 bus dst0 first
+        go 2 first
+
+huffDecompress :: Bus -> Word32 -> Word32 -> IO ()
+huffDecompress bus src0 dst0 = do
+    header <- read32 bus src0
+    let bitSize  = fromIntegral (header .&. 0x0F) :: Int
+        totalLen = header `shiftR` 8
+        endDst   = dst0 + totalLen
+    treeLenByte <- read8 bus (src0 + 4)
+    let treeSize = (fromIntegral treeLenByte + 1) * 2 :: Word32
+        rootAddr = src0 + 5
+        dataStart = src0 + 4 + treeSize
+
+        emitByte :: Word32 -> Word32 -> Int -> Word8 -> IO (Word32, Word32, Int)
+        emitByte dst wordAcc byteCnt b = do
+            let nextWord = wordAcc .|. (fromIntegral b `shiftL` (byteCnt * 8))
+                nextCnt  = byteCnt + 1
+            if nextCnt == 4
+                then do
+                    write32 bus dst nextWord
+                    pure (dst + 4, 0, 0)
+                else pure (dst, nextWord, nextCnt)
+
+        go :: Word32 -> Int -> Word32 -> Word32 -> Word32 -> Word32 -> Int -> Maybe Word8 -> IO ()
+        go dataPtr bitPos curWord nodeAddr dst wordAcc byteCnt halfNib
+            | dst >= endDst = pure ()
+            | bitPos < 0 = do
+                w <- read32 bus dataPtr
+                go (dataPtr + 4) 31 w nodeAddr dst wordAcc byteCnt halfNib
+            | otherwise = do
+                nodeByte <- read8 bus nodeAddr
+                let branchRight = testBit curWord bitPos
+                    isLeaf = if branchRight then testBit nodeByte 6 else testBit nodeByte 7
+                    offset = fromIntegral (nodeByte .&. 0x3F) :: Word32
+                    childAddr = (nodeAddr .&. complement 1) + 2 + offset * 2 + (if branchRight then 1 else 0)
+                if not isLeaf
+                    then go dataPtr (bitPos - 1) curWord childAddr dst wordAcc byteCnt halfNib
+                    else do
+                        leafVal <- read8 bus childAddr
+                        if bitSize == 8
+                            then do
+                                (dst1, w1, c1) <- emitByte dst wordAcc byteCnt leafVal
+                                go dataPtr (bitPos - 1) curWord rootAddr dst1 w1 c1 Nothing
+                            else case halfNib of
+                                Nothing ->
+                                    go dataPtr (bitPos - 1) curWord rootAddr dst wordAcc byteCnt (Just (leafVal .&. 0x0F))
+                                Just lo -> do
+                                    let packed = lo .|. ((leafVal .&. 0x0F) `shiftL` 4)
+                                    (dst1, w1, c1) <- emitByte dst wordAcc byteCnt packed
+                                    go dataPtr (bitPos - 1) curWord rootAddr dst1 w1 c1 Nothing
+
+    when (totalLen > 0) $ do
+        w0 <- read32 bus dataStart
+        go (dataStart + 4) 31 w0 rootAddr dst0 0 0 Nothing

@@ -1,0 +1,65 @@
+packages: .
+
+allow-newer: sdl2:*
+
+optimization: 2
+executable-stripping: True
+split-sections: True
+-- executable-dynamic: True
+
+package *
+  optimization: 2
+  split-sections: True
+  gcc-options:
+    -fdata-sections
+    -ffunction-sections
+
+if os(freebsd)
+  package *
+    ghc-options:
+      -optc-O2
+
+    gcc-options:
+      -O2
+
+  program-options
+    ghc-options:
+      -fasm
+      -optc-O2
+      -mavx2
+      -mbmi2
+      -mfma
+      -msse4.2
+      -fexcess-precision
+      -funbox-strict-fields
+      -optl-Wl,--gc-sections
+      -Wall
+      -Wcompat
+      -Wincomplete-uni-patterns
+      -Wincomplete-record-updates
+      -Widentities
+      -Wredundant-constraints
+      -Wunused-top-binds
+
+    gcc-options:
+      -O2
+
+if os(osx)
+  program-options
+    ghc-options:
+      -optl/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/usr/lib/libiconv.tbd
+      -optl/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/usr/lib/libcharset.tbd
+      -fexcess-precision
+      -funbox-strict-fields
+      -optc-O2
+      -optl-Wl,-dead_strip
+      -Wall
+      -Wcompat
+      -Wincomplete-uni-patterns
+      -Wincomplete-record-updates
+      -Widentities
+      -Wredundant-constraints
+      -Wunused-top-binds
+
+    gcc-options:
+      -O2

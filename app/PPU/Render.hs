@@ -1,0 +1,851 @@
+
+{-# LANGUAGE RecordWildCards #-}
+
+module PPU.Render
+    ( RenderBuffers
+    , newRenderBuffers
+    , renderScanline
+    , renderScanlineRange
+    ) where
+
+import Control.Monad (foldM, when)
+import Data.Bits ((.&.), (.|.), complement, shiftL, shiftR, testBit)
+import Data.Foldable (forM_)
+import Data.Int (Int16, Int32)
+import Data.Vector.Storable.Mutable qualified as SMV
+import Data.Vector.Unboxed.Mutable (IOVector)
+import Data.Vector.Unboxed.Mutable qualified as MV
+import Data.Word (Word8, Word16, Word32)
+import Memory.Bus (Bus(..))
+import Data.IORef (readIORef, modifyIORef')
+import qualified Data.Vector.Unboxed as UV
+
+
+data RenderBuffers = RenderBuffers
+    { rbBgColor   :: IOVector Word32
+    , rbBgPrio    :: IOVector Int
+    , rbBgPresent :: IOVector Bool
+    , rbObjColor  :: IOVector Word32
+    , rbObjPrio   :: IOVector Int
+    , rbObjSemi   :: IOVector Bool
+    , rbObjWin    :: IOVector Bool
+    , rbWinMask   :: IOVector Word8
+    }
+
+newRenderBuffers :: IO RenderBuffers
+newRenderBuffers = RenderBuffers
+    <$> MV.replicate (4 * 240) 0
+    <*> MV.replicate (4 * 240) 4
+    <*> MV.replicate (4 * 240) False
+    <*> MV.replicate 240 0
+    <*> MV.replicate 240 4
+    <*> MV.replicate 240 False
+    <*> MV.replicate 240 False
+    <*> MV.replicate 240 0x3F
+
+-- | Precomputed 32,768-entry OKLab cone-response LUT (O(1) per pixel, zero runtime pow).
+{-# NOINLINE oklabLut #-}
+oklabLut :: UV.Vector Word32
+oklabLut = UV.generate 32768 $ \idx ->
+    let bgr  = fromIntegral idx :: Word16
+        r0   = fromIntegral (bgr .&. 0x1F) / 31.0 :: Double
+        g0   = fromIntegral ((bgr `shiftR` 5) .&. 0x1F) / 31.0 :: Double
+        b0   = fromIntegral ((bgr `shiftR` 10) .&. 0x1F) / 31.0 :: Double
+
+        rLin = (r0 * 0.90 + g0 * 0.08 + b0 * 0.02) ** 1.65
+        gLin = (r0 * 0.05 + g0 * 0.88 + b0 * 0.07) ** 1.65
+        bLin = (r0 * 0.02 + g0 * 0.10 + b0 * 0.88) ** 1.65
+
+        lCone = (0.4122214708 * rLin + 0.5363325363 * gLin + 0.0514459929 * bLin) ** (1.0 / 3.0)
+        mCone = (0.2119034982 * rLin + 0.6806995451 * gLin + 0.1073969566 * bLin) ** (1.0 / 3.0)
+        sCone = (0.0883024619 * rLin + 0.2817188376 * gLin + 0.6299787005 * bLin) ** (1.0 / 3.0)
+
+        okL = 0.2104542553 * lCone + 0.7936177850 * mCone - 0.0040720468 * sCone
+        okA = (1.9779984951 * lCone - 2.4285922050 * mCone + 0.4505937099 * sCone) * 0.94
+        okB = (0.0259040371 * lCone + 0.7827717662 * mCone - 0.8086757660 * sCone) * 0.94
+
+        l' = (okL + 0.3963377774 * okA + 0.2158037573 * okB) ** 3
+        m' = (okL - 0.1055613458 * okA - 0.0638541728 * okB) ** 3
+        s' = (okL - 0.0894841775 * okA - 1.2914855480 * okB) ** 3
+
+        rOut = max 0.0 (min 1.0 ( 4.0767416621 * l' - 3.3077115913 * m' + 0.2309699292 * s')) ** (1.0 / 2.2)
+        gOut = max 0.0 (min 1.0 (-1.2684380046 * l' + 2.6097574011 * m' - 0.3413193965 * s')) ** (1.0 / 2.2)
+        bOut = max 0.0 (min 1.0 (-0.0041960863 * l' - 0.7034186147 * m' + 1.7076147010 * s')) ** (1.0 / 2.2)
+
+        r8 = round (rOut * 255.0) :: Word32
+        g8 = round (gOut * 255.0) :: Word32
+        b8 = round (bOut * 255.0) :: Word32
+    in 0xFF000000 .|. (r8 `shiftL` 16) .|. (g8 `shiftL` 8) .|. b8
+
+{-# INLINE bgr555ToArgb #-}
+bgr555ToArgb :: Word16 -> Word32
+bgr555ToArgb bgr = UV.unsafeIndex oklabLut (fromIntegral (bgr .&. 0x7FFF))
+
+readIo16 :: Bus -> Int -> IO Word16
+readIo16 Bus{..} off = do
+    lo <- fromIntegral <$> MV.unsafeRead ioRegs off
+    hi <- fromIntegral <$> MV.unsafeRead ioRegs (off + 1)
+    pure (lo .|. (hi `shiftL` 8))
+
+readPal16 :: Bus -> Int -> IO Word16
+readPal16 Bus{..} idx = do
+    let off = (idx .&. 0x1FF) * 2
+    lo <- fromIntegral <$> MV.unsafeRead palette off
+    hi <- fromIntegral <$> MV.unsafeRead palette (off + 1)
+    pure (lo .|. (hi `shiftL` 8))
+
+readVram16 :: Bus -> Int -> IO Word16
+readVram16 Bus{..} off = do
+    let a = off .&. 0xFFFE
+    lo <- fromIntegral <$> MV.unsafeRead vram a
+    hi <- fromIntegral <$> MV.unsafeRead vram (a + 1)
+    pure (lo .|. (hi `shiftL` 8))
+
+readOam16 :: Bus -> Int -> IO Word16
+readOam16 Bus{..} off = do
+    let a = off .&. 0x3FE
+    lo <- fromIntegral <$> MV.unsafeRead oam a
+    hi <- fromIntegral <$> MV.unsafeRead oam (a + 1)
+    pure (lo .|. (hi `shiftL` 8))
+
+-- | Render one visible scanline.
+renderScanline :: Bus -> RenderBuffers -> SMV.IOVector Word32 -> Int -> IO ()
+renderScanline bus rbufs fb y = renderScanlineRange bus rbufs fb y 0 240
+
+-- | Render a horizontal pixel span [xStart, xEnd) on visible scanline y.
+renderScanlineRange :: Bus -> RenderBuffers -> SMV.IOVector Word32 -> Int -> Int -> Int -> IO ()
+renderScanlineRange bus RenderBuffers{..} fb y xStart xEnd =
+    when (xStart < xEnd && xStart >= 0 && xEnd <= 240) $ do
+        dispcnt <- readIo16 bus 0x00
+        let rowBase = y * 240
+
+        if testBit dispcnt 7
+            then forM_ [xStart .. xEnd - 1] $ \x ->
+                SMV.write fb (rowBase + x) 0xFFFFFFFF
+        else do
+            backdrop <- bgr555ToArgb <$> readPal16 bus 0
+
+            MV.set rbBgPresent False
+            MV.set rbObjPrio 4
+            MV.set rbObjSemi False
+            MV.set rbObjWin False
+
+            let bgColor   = rbBgColor
+                bgPrio    = rbBgPrio
+                bgPresent = rbBgPresent
+                objColor  = rbObjColor
+                objPrio   = rbObjPrio
+                objSemi   = rbObjSemi
+                objWin    = rbObjWin
+                winMask   = rbWinMask
+
+            computeWindowMask bus dispcnt y winMask
+
+            when (testBit dispcnt 12 || testBit dispcnt 15) $ do
+                renderObjLine bus objColor objPrio objSemi
+                    objWin dispcnt y
+                when (testBit dispcnt 15) $
+                    applyObjWindowMask bus dispcnt y winMask objWin
+
+            let bgMode = dispcnt .&. 0x7
+
+            case bgMode of
+                0 ->
+                    forM_ [0..3] $ \bg ->
+                        if testBit dispcnt (8 + bg)
+                            then renderRegularBgLine
+                                bus bgColor bgPrio bgPresent winMask y bg
+                            else pure ()
+
+                1 -> do
+                    forM_ [0, 1] $ \bg ->
+                        if testBit dispcnt (8 + bg)
+                            then renderRegularBgLine
+                                bus bgColor bgPrio bgPresent winMask y bg
+                            else pure ()
+
+                    if testBit dispcnt 10
+                        then renderAffineBgLine
+                            bus bgColor bgPrio bgPresent winMask y 2
+                        else pure ()
+
+                2 ->
+                    forM_ [2, 3] $ \bg ->
+                        if testBit dispcnt (8 + bg)
+                            then renderAffineBgLine
+                                bus bgColor bgPrio bgPresent winMask y bg
+                            else pure ()
+
+                3 ->
+                    if testBit dispcnt 10
+                        then forM_ [0..239] $ \x -> do
+                            m <- MV.read winMask x
+                            if testBit m 2
+                                then do
+                                    c <- bgr555ToArgb <$>
+                                        readVram16 bus ((y * 240 + x) * 2)
+                                    pushBgPixel bgColor bgPrio bgPresent
+                                        x c 0 2
+                                else pure ()
+                        else pure ()
+
+                4 ->
+                    if testBit dispcnt 10
+                        then do
+                            let pageBase =
+                                    if testBit dispcnt 4 then 0xA000 else 0
+
+                            forM_ [0..239] $ \x -> do
+                                m <- MV.read winMask x
+                                if testBit m 2
+                                    then do
+                                        idx <- fromIntegral <$>
+                                            MV.read (vram bus)
+                                                (pageBase + y * 240 + x)
+                                        c <- bgr555ToArgb <$>
+                                            readPal16 bus idx
+                                        pushBgPixel bgColor bgPrio bgPresent
+                                            x c 0 2
+                                    else pure ()
+                        else pure ()
+
+                5 ->
+                    if testBit dispcnt 10
+                        then do
+                            let pageBase = if testBit dispcnt 4 then 0xA000 else 0
+                            pa <- fromIntegral <$> readIo16 bus 0x20 :: IO Int16
+                            pc <- fromIntegral <$> readIo16 bus 0x24 :: IO Int16
+                            startX <- readIORef (bg2RefX bus)
+                            startY <- readIORef (bg2RefY bus)
+                            forM_ [0..239] $ \x -> do
+                                m <- MV.read winMask x
+                                if testBit m 2
+                                    then do
+                                        let x32 = fromIntegral x :: Int32
+                                            tx = fromIntegral ((startX + fromIntegral pa * x32) `shiftR` 8) :: Int
+                                            ty = fromIntegral ((startY + fromIntegral pc * x32) `shiftR` 8) :: Int
+                                        if tx >= 0 && tx < 160 && ty >= 0 && ty < 128
+                                            then do
+                                                c <- bgr555ToArgb <$> readVram16 bus (pageBase + (ty * 160 + tx) * 2)
+                                                pushBgPixel bgColor bgPrio bgPresent x c 0 2
+                                            else pure ()
+                                    else pure ()
+                        else pure ()
+
+                _ -> pure ()
+
+            bldcnt   <- readIo16 bus 0x50
+            bldalpha <- readIo16 bus 0x52
+            bldyRaw  <- readIo16 bus 0x54
+
+            let bldMode = (bldcnt `shiftR` 6) .&. 0x3
+                eva = min 16
+                    (fromIntegral (bldalpha .&. 0x1F) :: Int)
+                evb = min 16
+                    (fromIntegral ((bldalpha `shiftR` 8) .&. 0x1F) :: Int)
+                evy = min 16
+                    (fromIntegral (bldyRaw .&. 0x1F) :: Int)
+
+            -- Compose visible candidates across [xStart, xEnd) in actual priority order.
+            forM_ [xStart .. xEnd - 1] $ \x -> do
+                oC <- MV.unsafeRead objColor x
+                oP <- MV.unsafeRead objPrio x
+                oS <- MV.unsafeRead objSemi x
+                m  <- MV.unsafeRead winMask x
+
+                let objVis = testBit dispcnt 12 && oP < 4 && testBit m 4
+                    initTop = if objVis then (oP, -1, 4, oC, oS)
+                                        else (4, 6, 5, backdrop, False)
+
+                    pickTop cur@(tp, tt, _, _, _) bg = do
+                        let i = bg * 240 + x
+                        pres <- MV.unsafeRead bgPresent i
+                        if pres && testBit m bg
+                            then do
+                                c <- MV.unsafeRead bgColor i
+                                p <- MV.unsafeRead bgPrio i
+                                pure $ if (p, bg) < (tp, tt)
+                                    then (p, bg, bg, c, False)
+                                    else cur
+                            else pure cur
+
+                (tp, tt, topBit, topC, topSemi) <- foldM pickTop initTop [0..3]
+
+                let initSec0 = (4, 6, 5, backdrop)
+                    initSec =
+                        if topBit /= 4 && objVis && (oP, -1) > (tp, tt)
+                            then (oP, -1, 4, oC)
+                            else initSec0
+
+                    pickSec cur@(sp, st, _, _) bg = do
+                        let i = bg * 240 + x
+                        pres <- MV.unsafeRead bgPresent i
+                        if pres && testBit m bg
+                            then do
+                                c <- MV.unsafeRead bgColor i
+                                p <- MV.unsafeRead bgPrio i
+                                pure $ if (p, bg) > (tp, tt) && (p, bg) < (sp, st)
+                                    then (p, bg, bg, c)
+                                    else cur
+                            else pure cur
+
+                (_, _, secBit, secC) <- foldM pickSec initSec [0..3]
+
+                let hasSecond = topBit /= 5 && secBit <= 5 && testBit bldcnt (8 + secBit)
+                    forceSemi = topBit == 4 && topSemi && hasSecond
+                    doAlpha = testBit m 5 && hasSecond
+                              && (forceSemi || (bldMode == 1 && testBit bldcnt topBit))
+                    blended
+                        | doAlpha = applyAlpha eva evb topC secC
+
+                        | testBit m 5 && (bldMode == 2 || bldMode == 3)
+                          && evy > 0 && testBit bldcnt topBit =
+                            applyFade (bldMode == 2) evy topC
+                        | otherwise = topC
+
+                SMV.unsafeWrite fb (rowBase + x) blended
+
+            greenswap <- readIo16 bus 0x02
+            when (testBit greenswap 0) $ do
+                let pairStart = (xStart + 1) .&. complement 1
+                    pairEnd   = xEnd .&. complement 1
+                    swapPair px
+                        | px >= pairEnd = pure ()
+                        | otherwise = do
+                            c0 <- SMV.unsafeRead fb (rowBase + px)
+                            c1 <- SMV.unsafeRead fb (rowBase + px + 1)
+                            let g0 = c0 .&. 0x0000FF00
+                                g1 = c1 .&. 0x0000FF00
+                            SMV.unsafeWrite fb (rowBase + px)     ((c0 .&. complement 0x0000FF00) .|. g1)
+                            SMV.unsafeWrite fb (rowBase + px + 1) ((c1 .&. complement 0x0000FF00) .|. g0)
+                            swapPair (px + 2)
+                swapPair pairStart
+
+-- Store a BG candidate independently. No other BG can overwrite it.
+pushBgPixel
+    :: IOVector Word32
+    -> IOVector Int
+    -> IOVector Bool
+    -> Int -> Word32 -> Int -> Int -> IO ()
+pushBgPixel bgColor bgPrio bgPresent x col prio layer = do
+    let i = layer * 240 + x
+    MV.write bgColor i col
+    MV.write bgPrio i prio
+    MV.write bgPresent i True
+
+computeWindowMask :: Bus -> Word16 -> Int -> IOVector Word8 -> IO ()
+computeWindowMask bus dispcnt y mask = do
+    let win0En = testBit dispcnt 13
+        win1En = testBit dispcnt 14
+        objWEn = testBit dispcnt 15
+
+    if not (win0En || win1En || objWEn)
+        then MV.set mask 0x3F
+        else do
+            winin  <- readIo16 bus 0x48
+            winout <- readIo16 bus 0x4A
+
+            let w0Mask  = fromIntegral (winin .&. 0x3F) :: Word8
+                w1Mask  = fromIntegral ((winin `shiftR` 8) .&. 0x3F) :: Word8
+                outMask = fromIntegral (winout .&. 0x3F) :: Word8
+
+            MV.set mask outMask
+
+            w0h <- readIo16 bus 0x40
+            w0v <- readIo16 bus 0x44
+            w1h <- readIo16 bus 0x42
+            w1v <- readIo16 bus 0x46
+
+            let inRange a b v = if a == b || a >= 240 then False else if a < b then v >= a && v < b else v >= a || v < b
+                y0T = fromIntegral ((w0v `shiftR` 8) .&. 0xFF) :: Int
+                y0B = fromIntegral (w0v .&. 0xFF) :: Int
+                x0L = fromIntegral ((w0h `shiftR` 8) .&. 0xFF) :: Int
+                x0R = fromIntegral (w0h .&. 0xFF) :: Int
+                y1T = fromIntegral ((w1v `shiftR` 8) .&. 0xFF) :: Int
+                y1B = fromIntegral (w1v .&. 0xFF) :: Int
+                x1L = fromIntegral ((w1h `shiftR` 8) .&. 0xFF) :: Int
+                x1R = fromIntegral (w1h .&. 0xFF) :: Int
+
+            when (win1En && inRange y1T y1B y) $
+                forM_ [0..239] $ \x -> when (inRange x1L x1R x) $ MV.unsafeWrite mask x w1Mask
+            when (win0En && inRange y0T y0B y) $
+                forM_ [0..239] $ \x -> when (inRange x0L x0R x) $ MV.unsafeWrite mask x w0Mask
+
+applyObjWindowMask :: Bus -> Word16 -> Int -> IOVector Word8 -> IOVector Bool -> IO ()
+applyObjWindowMask bus dispcnt y mask objWin = do
+    winout <- readIo16 bus 0x4A
+
+    w0h <- readIo16 bus 0x40
+    w1h <- readIo16 bus 0x42
+    w0v <- readIo16 bus 0x44
+    w1v <- readIo16 bus 0x46
+
+    let objWMask = fromIntegral ((winout `shiftR` 8) .&. 0x3F) :: Word8
+
+        win0En = testBit dispcnt 13
+        win1En = testBit dispcnt 14
+
+        inRange a b v
+            | a == b || a >= 240 = False
+            | a < b              = v >= a && v < b
+            | otherwise          = v >= a || v < b
+
+        x0L = fromIntegral ((w0h `shiftR` 8) .&. 0xFF) :: Int
+        x0R = fromIntegral (w0h .&. 0xFF) :: Int
+        x1L = fromIntegral ((w1h `shiftR` 8) .&. 0xFF) :: Int
+        x1R = fromIntegral (w1h .&. 0xFF) :: Int
+
+        y0T = fromIntegral ((w0v `shiftR` 8) .&. 0xFF) :: Int
+        y0B = fromIntegral (w0v .&. 0xFF) :: Int
+        y1T = fromIntegral ((w1v `shiftR` 8) .&. 0xFF) :: Int
+        y1B = fromIntegral (w1v .&. 0xFF) :: Int
+
+        inW0 = win0En && inRange y0T y0B y
+        inW1 = win1En && inRange y1T y1B y
+
+    forM_ [0..239] $ \x -> do
+        isOw <- MV.read objWin x
+
+        let insideW0 = inW0 && inRange x0L x0R x
+            insideW1 = inW1 && inRange x1L x1R x
+
+        if isOw && not insideW0 && not insideW1
+            then MV.write mask x objWMask
+            else pure ()
+
+renderRegularBgLine
+    :: Bus -> IOVector Word32 -> IOVector Int -> IOVector Bool
+    -> IOVector Word8 -> Int -> Int -> IO ()
+renderRegularBgLine bus bgColor bgPrio bgPresent winMask y bg = do
+    cnt  <- readIo16 bus (0x08 + bg * 2)
+    hofs <- fromIntegral <$> readIo16 bus (0x10 + bg * 4) :: IO Int
+    vofs <- fromIntegral <$> readIo16 bus (0x12 + bg * 4) :: IO Int
+
+    mos <- readIo16 bus 0x4C
+    let prio       = fromIntegral (cnt .&. 0x3) :: Int
+        mosEn      = testBit cnt 6
+        bgMosH     = fromIntegral (mos .&. 0xF) + 1 :: Int
+        bgMosV     = fromIntegral ((mos `shiftR` 4) .&. 0xF) + 1 :: Int
+        charBase   = fromIntegral ((cnt `shiftR` 2) .&. 0x3) * 0x4000
+        is8bpp     = testBit cnt 7
+        screenBase = fromIntegral ((cnt `shiftR` 8) .&. 0x1F) * 0x800
+        sizeCode   = (cnt `shiftR` 14) .&. 0x3
+
+        (wMask, hMask) = case sizeCode of
+            0 -> (255, 255)
+            1 -> (511, 255)
+            2 -> (255, 511)
+            _ -> (511, 511)
+
+        effY    = if mosEn && bgMosV > 1 then y - (y `mod` bgMosV) else y
+        sy      = (effY + vofs) .&. hMask
+        tileY   = sy `shiftR` 3
+        inTileY = sy .&. 7
+
+    forM_ [0..239] $ \x -> do
+        m <- MV.read winMask x
+
+        if testBit m bg
+            then do
+                let effX    = if mosEn && bgMosH > 1 then x - (x `mod` bgMosH) else x
+                    sx      = (effX + hofs) .&. wMask
+                    tileX   = sx `shiftR` 3
+                    inTileX = sx .&. 7
+
+                    sbOff = case sizeCode of
+                        1 -> if tileX >= 32 then 0x800 else 0
+                        2 -> if tileY >= 32 then 0x800 else 0
+                        3 ->
+                            (if tileX >= 32 then 0x800 else 0)
+                            + (if tileY >= 32 then 0x1000 else 0)
+                        _ -> 0
+
+                    entryAddr =
+                        (screenBase + sbOff
+                            + (((tileY .&. 31) * 32
+                                + (tileX .&. 31)) * 2))
+                        .&. 0xFFFE
+
+                entry <- readVram16 bus entryAddr
+
+                let tileNum = fromIntegral (entry .&. 0x3FF) :: Int
+                    hFlip   = testBit entry 10
+                    vFlip   = testBit entry 11
+                    palBank = fromIntegral
+                        ((entry `shiftR` 12) .&. 0xF) :: Int
+
+                    px = if hFlip then 7 - inTileX else inTileX
+                    py = if vFlip then 7 - inTileY else inTileY
+
+                colorIdx <- if is8bpp
+                    then do
+                        let addr =
+                                (charBase + tileNum * 64 + py * 8 + px)
+                                .&. 0xFFFF
+                        fromIntegral <$> MV.read (vram bus) addr
+                    else do
+                        let addr =
+                                (charBase + tileNum * 32 + py * 4
+                                    + (px `shiftR` 1))
+                                .&. 0xFFFF
+                        byte <- MV.read (vram bus) addr
+                        let nibble =
+                                if testBit px 0
+                                    then byte `shiftR` 4
+                                    else byte .&. 0xF
+                        pure
+                            (if nibble == 0
+                                then 0
+                                else palBank * 16 + fromIntegral nibble)
+
+                if colorIdx /= 0
+                    then do
+                        argb <- bgr555ToArgb <$> readPal16 bus colorIdx
+                        pushBgPixel bgColor bgPrio bgPresent
+                            x argb prio bg
+                    else pure ()
+            else pure ()
+
+renderAffineBgLine
+    :: Bus -> IOVector Word32 -> IOVector Int -> IOVector Bool
+    -> IOVector Word8 -> Int -> Int -> IO ()
+renderAffineBgLine bus bgColor bgPrio bgPresent winMask y bg = do
+    cnt <- readIo16 bus (0x08 + bg * 2)
+    mos <- readIo16 bus 0x4C
+
+    let prio       = fromIntegral (cnt .&. 0x3) :: Int
+        mosEn      = testBit cnt 6
+        bgMosH     = fromIntegral (mos .&. 0xF) + 1 :: Int
+        bgMosV     = fromIntegral ((mos `shiftR` 4) .&. 0xF) + 1 :: Int
+        charBase   = fromIntegral ((cnt `shiftR` 2) .&. 0x3) * 0x4000
+        screenBase = fromIntegral ((cnt `shiftR` 8) .&. 0x1F) * 0x800
+        wrapAround = testBit cnt 13
+        sizeCode   = (cnt `shiftR` 14) .&. 0x3
+        dim        = 128 `shiftL` fromIntegral sizeCode :: Int
+        tilesDim   = dim `shiftR` 3
+        regBase    = if bg == 2 then 0x20 else 0x30
+        refXVar    = if bg == 2 then bg2RefX bus else bg3RefX bus
+        refYVar    = if bg == 2 then bg2RefY bus else bg3RefY bus
+
+    pa <- fromIntegral <$> readIo16 bus regBase       :: IO Int16
+    pb <- fromIntegral <$> readIo16 bus (regBase + 2) :: IO Int16
+    pc <- fromIntegral <$> readIo16 bus (regBase + 4) :: IO Int16
+    pd <- fromIntegral <$> readIo16 bus (regBase + 6) :: IO Int16
+
+    startX0 <- readIORef refXVar
+    startY0 <- readIORef refYVar
+    let yBack  = if mosEn && bgMosV > 1 then fromIntegral (y `mod` bgMosV) :: Int32 else 0
+        startX = startX0 - fromIntegral pb * yBack
+        startY = startY0 - fromIntegral pd * yBack
+
+    forM_ [0..239] $ \x -> do
+        m <- MV.read winMask x
+
+        if testBit m bg
+            then do
+                let effX = if mosEn && bgMosH > 1 then x - (x `mod` bgMosH) else x
+                    x32  = fromIntegral effX :: Int32
+
+                    tx0 =
+                        fromIntegral
+                            ((startX + fromIntegral pa * x32) `shiftR` 8)
+                            :: Int
+
+                    ty0 =
+                        fromIntegral
+                            ((startY + fromIntegral pc * x32) `shiftR` 8)
+                            :: Int
+
+                    inBounds =
+                        wrapAround
+                        || (tx0 >= 0 && tx0 < dim
+                            && ty0 >= 0 && ty0 < dim)
+
+                if inBounds
+                    then do
+                        let tx      = tx0 .&. (dim - 1)
+                            ty      = ty0 .&. (dim - 1)
+                            tileX   = tx `shiftR` 3
+                            tileY   = ty `shiftR` 3
+                            inTileX = tx .&. 7
+                            inTileY = ty .&. 7
+
+                            mapAddr =
+                                (screenBase + tileY * tilesDim + tileX)
+                                .&. 0xFFFF
+
+                        tileNum <- fromIntegral <$>
+                            MV.read (vram bus) mapAddr
+
+                        let pixAddr =
+                                (charBase + tileNum * 64
+                                    + inTileY * 8 + inTileX)
+                                .&. 0xFFFF
+
+                        cIdx <- fromIntegral <$>
+                            MV.read (vram bus) pixAddr
+
+                        if cIdx /= 0
+                            then do
+                                argb <- bgr555ToArgb <$>
+                                    readPal16 bus cIdx
+                                pushBgPixel bgColor bgPrio bgPresent
+                                    x argb prio bg
+                            else pure ()
+                    else pure ()
+            else pure ()
+
+    modifyIORef' refXVar (+ fromIntegral pb)
+    modifyIORef' refYVar (+ fromIntegral pd)
+
+
+renderObjLine
+    :: Bus -> IOVector Word32 -> IOVector Int
+    -> IOVector Bool -> IOVector Bool -> Word16 -> Int -> IO ()
+renderObjLine bus objColor objPrio objSemi objWin dispcnt y = do
+    mos <- readIo16 bus 0x4C
+    let is1D    = testBit dispcnt 6
+        objMosH = fromIntegral ((mos `shiftR` 8) .&. 0xF) + 1 :: Int
+        objMosV = fromIntegral ((mos `shiftR` 12) .&. 0xF) + 1 :: Int
+
+    forM_ [127, 126 .. 0] $ \idx -> do
+        let base = idx * 8
+
+        attr0 <- readOam16 bus base
+
+        let objMode = (attr0 `shiftR` 8) .&. 0x3
+
+        if objMode == 2
+            then pure ()
+            else do
+                attr1 <- readOam16 bus (base + 2)
+                attr2 <- readOam16 bus (base + 4)
+
+                let rawY = fromIntegral (attr0 .&. 0xFF) :: Int
+                    objY = if rawY >= 160 then rawY - 256 else rawY
+                    shape = (attr0 `shiftR` 14) .&. 0x3
+                    size  = (attr1 `shiftR` 14) .&. 0x3
+
+                    (w, h) = objDimensions shape size
+
+                    isAffine = testBit objMode 0
+                    isDouble = objMode == 3
+
+                    boxW = if isDouble then w * 2 else w
+                    boxH = if isDouble then h * 2 else h
+
+                if y >= objY && y < objY + boxH
+                    then do
+                        let rawX = fromIntegral (attr1 .&. 0x1FF) :: Int
+                            objX = if rawX >= 240 then rawX - 512 else rawX
+
+                            gfxMode = (attr0 `shiftR` 10) .&. 0x3
+                            is8bpp  = testBit attr0 13
+
+                            baseTile =
+                                let n = fromIntegral (attr2 .&. 0x3FF)
+                                in if is8bpp then n .&. complement 1 else n
+
+                            prio = fromIntegral
+                                ((attr2 `shiftR` 10) .&. 0x3) :: Int
+
+                            palBank = fromIntegral
+                                ((attr2 `shiftR` 12) .&. 0xF) :: Int
+
+                            tilesPerRow = w `shiftR` 3
+
+                        (pa, pb, pc, pd) <-
+                            if isAffine
+                                then do
+                                    let matIdx = fromIntegral
+                                            ((attr1 `shiftR` 9) .&. 0x1F)
+                                            :: Int
+                                        mBase = matIdx * 32
+
+                                    a <- fromIntegral <$>
+                                        readOam16 bus (mBase + 6) :: IO Int16
+                                    b <- fromIntegral <$>
+                                        readOam16 bus (mBase + 14) :: IO Int16
+                                    c <- fromIntegral <$>
+                                        readOam16 bus (mBase + 22) :: IO Int16
+                                    d <- fromIntegral <$>
+                                        readOam16 bus (mBase + 30) :: IO Int16
+
+                                    pure
+                                        ( fromIntegral a :: Int
+                                        , fromIntegral b :: Int
+                                        , fromIntegral c :: Int
+                                        , fromIntegral d :: Int
+                                        )
+                                else do
+                                    let hFlip = testBit attr1 12
+                                        vFlip = testBit attr1 13
+
+                                    pure
+                                        ( if hFlip then -256 else 256
+                                        , 0
+                                        , 0
+                                        , if vFlip then -256 else 256
+                                        )
+
+                        let objMosEn = testBit attr0 12
+                            effObjY  = if objMosEn && objMosV > 1 then max objY (y - (y `mod` objMosV)) else y
+                            halfBoxW = boxW `shiftR` 1
+                            halfBoxH = boxH `shiftR` 1
+                            halfW    = w `shiftR` 1
+                            halfH    = h `shiftR` 1
+                            relY     = (effObjY - objY) - halfBoxH
+
+                        forM_ [0 .. boxW - 1] $ \dx -> do
+                            let screenX = objX + dx
+
+                            if screenX >= 0 && screenX < 240
+                                then do
+                                    let effScreenX = if objMosEn && objMosH > 1 then screenX - (screenX `mod` objMosH) else screenX
+                                        effDx      = max 0 (effScreenX - objX)
+                                        relX       = effDx - halfBoxW
+
+                                        texX =
+                                            ((pa * relX + pb * relY) `shiftR` 8)
+                                            + halfW
+                                            - if not isAffine && pa < 0 then 1 else 0
+
+                                        texY =
+                                            ((pc * relX + pd * relY) `shiftR` 8)
+                                            + halfH
+                                            - if not isAffine && pd < 0 then 1 else 0
+
+                                    if texX >= 0 && texX < w
+                                        && texY >= 0 && texY < h
+                                        then do
+                                            let tileCol = texX `shiftR` 3
+                                                tileRow = texY `shiftR` 3
+                                                inTileX = texX .&. 7
+                                                inTileY = texY .&. 7
+
+                                                tileOffset =
+                                                    if is1D
+                                                        then (tileRow * tilesPerRow
+                                                            + tileCol)
+                                                            * (if is8bpp then 2 else 1)
+                                                        else tileRow * 32
+                                                            + tileCol
+                                                            * (if is8bpp then 2 else 1)
+
+                                                tileNum =
+                                                    (baseTile + tileOffset) .&. 0x3FF
+
+                                                charAddr = 0x10000 + tileNum * 32
+
+                                            cIdx <- if is8bpp
+                                                then do
+                                                    let a =
+                                                            (charAddr
+                                                                + inTileY * 8
+                                                                + inTileX)
+                                                            .&. 0x17FFF
+
+                                                    b <- fromIntegral <$>
+                                                        MV.read (vram bus) a
+
+                                                    pure (if b == 0 then 0 else 256 + b)
+                                                else do
+                                                    let a =
+                                                            (charAddr
+                                                                + inTileY * 4
+                                                                + (inTileX `shiftR` 1))
+                                                            .&. 0x17FFF
+
+                                                    byte <- MV.read (vram bus) a
+
+                                                    let nib =
+                                                            if testBit inTileX 0
+                                                                then byte `shiftR` 4
+                                                                else byte .&. 0xF
+
+                                                    pure
+                                                        (if nib == 0
+                                                            then 0
+                                                            else 256 + palBank * 16
+                                                                + fromIntegral nib)
+
+                                            if cIdx /= 0
+                                                then
+                                                    if gfxMode == 2
+                                                        then MV.write objWin screenX True
+                                                        else do
+                                                            curP <- MV.read objPrio screenX
+
+                                                            if prio <= curP
+                                                                then do
+                                                                    argb <- bgr555ToArgb <$>
+                                                                        readPal16 bus cIdx
+
+                                                                    MV.write objColor screenX argb
+                                                                    MV.write objPrio screenX prio
+                                                                    MV.write objSemi screenX (gfxMode == 1)
+                                                                else pure ()
+                                                else pure ()
+                                        else pure ()
+                                else pure ()
+                    else pure ()
+
+objDimensions :: Word16 -> Word16 -> (Int, Int)
+objDimensions shape size = case (shape, size) of
+    (0, 0) -> (8, 8)
+    (0, 1) -> (16, 16)
+    (0, 2) -> (32, 32)
+    (0, 3) -> (64, 64)
+    (1, 0) -> (16, 8)
+    (1, 1) -> (32, 8)
+    (1, 2) -> (32, 16)
+    (1, 3) -> (64, 32)
+    (2, 0) -> (8, 16)
+    (2, 1) -> (8, 32)
+    (2, 2) -> (16, 32)
+    (2, 3) -> (32, 64)
+    _      -> (8, 8)
+
+applyAlpha :: Int -> Int -> Word32 -> Word32 -> Word32
+applyAlpha eva evb top bot =
+    let channel shift =
+            fromIntegral ((top `shiftR` shift) .&. 0xFF) :: Int
+
+        botChannel shift =
+            fromIntegral ((bot `shiftR` shift) .&. 0xFF) :: Int
+
+        blend c1 c2 = min 31 ((c1 * eva + c2 * evb) `shiftR` 4)
+
+        to8 c = (c `shiftL` 3) .|. (c `shiftR` 2)
+
+        r = to8 (blend (channel 16 `shiftR` 3) (botChannel 16 `shiftR` 3))
+        g = to8 (blend (channel 8 `shiftR` 3) (botChannel 8 `shiftR` 3))
+        b = to8 (blend (channel 0 `shiftR` 3) (botChannel 0 `shiftR` 3))
+
+    in 0xFF000000
+       .|. (fromIntegral r `shiftL` 16)
+       .|. (fromIntegral g `shiftL` 8)
+       .|. fromIntegral b
+
+applyFade :: Bool -> Int -> Word32 -> Word32
+applyFade toWhite evy argb =
+    let channel shift =
+            fromIntegral ((argb `shiftR` shift) .&. 0xFF) `shiftR` 3 :: Int
+
+        fade c =
+            if toWhite
+                then c + (((31 - c) * evy) `shiftR` 4)
+                else c - ((c * evy) `shiftR` 4)
+
+        to8 c =
+            let v = max 0 (min 31 c)
+            in (v `shiftL` 3) .|. (v `shiftR` 2)
+
+        r = to8 (fade (channel 16))
+        g = to8 (fade (channel 8))
+        b = to8 (fade (channel 0))
+
+    in 0xFF000000
+       .|. (fromIntegral r `shiftL` 16)
+       .|. (fromIntegral g `shiftL` 8)
+       .|. fromIntegral b

@@ -1,0 +1,268 @@
+{-# LANGUAGE OverloadedStrings, RecordWildCards #-}
+
+module Main (main) where
+
+
+import Cartridge (Cartridge(..), SensorType(..), loadCartridge)
+import CPU.Core (newCPU, stepCPU)
+import Data.Bits ((.&.), (.|.), clearBit, setBit, shiftL, shiftR)
+import Data.ByteString.Unsafe (unsafePackCStringLen)
+import Foreign.Marshal.Alloc (mallocBytes, free)
+import Control.Monad (when, void)
+import Data.Foldable (forM_)
+import Data.IORef (readIORef, writeIORef)
+import Data.Vector.Storable.Mutable qualified as SMV
+import Data.Vector.Unboxed.Mutable qualified as MV
+import Data.Word (Word8, Word16, Word32)
+import Foreign.Marshal.Array (withArrayLen)
+import Foreign.Marshal.Utils (with)
+import Foreign.Storable (pokeElemOff)
+import Foreign.Ptr (Ptr, castPtr, nullFunPtr, nullPtr)
+import Memory.Bus (halted, Bus(..), loadSaveFile, newBus, writeSaveFile, stepTimers)
+import PPU.PPU (beginScanline, enterHBlank)
+import PPU.Render (newRenderBuffers)
+import SDL qualified
+import SDL.Raw.Audio qualified as RawAudio
+import SDL.Raw.Enum qualified as RawEnum
+import SDL.Raw.Types qualified as RawTypes
+import System.Environment (getArgs)
+
+main :: IO ()
+main = do
+    args <- getArgs
+    case args of
+        [romPath] -> do
+            result <- loadCartridge romPath
+            case result of
+                Left err   -> putStrLn ("Error: " <> err)
+                Right cart -> runSdlEmulator (savPathFor romPath) cart
+        _ -> putStrLn "Usage: cabal run monadadvance -- <path-to-rom.gba>"
+
+savPathFor :: FilePath -> FilePath
+savPathFor path
+    | reverse (take 4 (reverse path)) == ".gba" = take (length path - 4) path <> ".sav"
+    | otherwise = path <> ".sav"
+
+runSdlEmulator :: FilePath -> Cartridge -> IO ()
+runSdlEmulator savPath cart = do
+    SDL.initialize [SDL.InitVideo, SDL.InitAudio]
+    let desiredSpec = RawTypes.AudioSpec
+            { RawTypes.audioSpecFreq     = 48000
+            , RawTypes.audioSpecFormat   = RawEnum.SDL_AUDIO_S16LSB
+            , RawTypes.audioSpecChannels = 2
+            , RawTypes.audioSpecSilence  = 0
+            , RawTypes.audioSpecSamples  = 512
+            , RawTypes.audioSpecSize     = 0
+            , RawTypes.audioSpecCallback = nullFunPtr
+            , RawTypes.audioSpecUserdata = nullPtr
+            }
+    audioDev <- with desiredSpec $ \specPtr ->
+        RawAudio.openAudioDevice nullPtr 0 specPtr nullPtr 0
+    putStrLn ("SDL2 Audio Device ID: " <> show audioDev)
+    when (audioDev > 0) $
+        RawAudio.pauseAudioDevice audioDev 0
+
+    window <- SDL.createWindow
+        "MonadAdvance"
+        SDL.defaultWindow { SDL.windowInitialSize = SDL.V2 720 480 }
+    renderer <- SDL.createRenderer window (-1) SDL.defaultRenderer
+        { SDL.rendererType = SDL.AcceleratedRenderer }
+    texture <- SDL.createTexture renderer SDL.ARGB8888 SDL.TextureAccessStreaming (SDL.V2 240 160)
+
+    bus   <- newBus cart
+    loadSaveFile bus savPath
+    cpu   <- newCPU
+    fb    <- SMV.replicate (240 * 160) (0xFF000000 :: Word32)
+    prevFb <- SMV.replicate (240 * 160) 0
+    rbufs <- newRenderBuffers
+    fbBytesPtr <- mallocBytes (240 * 160 * 4)
+    fbBytes    <- unsafePackCStringLen (fbBytesPtr, 240 * 160 * 4)
+
+    let frameLoop :: Int -> IO ()
+        frameLoop frame = do
+            frameStart <- SDL.ticks
+            -- Active display (lines 0..159): 960 draw cycles -> render & HBlank -> 272 HBlank cycles
+            forM_ [0..159 :: Int] $ \ln -> do
+                beginScanline cpu bus rbufs fb (fromIntegral ln)
+                runLine True 960
+                enterHBlank cpu bus rbufs fb (fromIntegral ln)
+                runLine False 272
+
+            events <- SDL.pollEvents
+            let quit = any (isQuitEvent . SDL.eventPayload) events
+            updateJoypad bus events
+
+            -- VBlank (lines 160..227)
+            forM_ [160..227 :: Int] $ \ln -> do
+                beginScanline cpu bus rbufs fb (fromIntegral ln)
+                runLine False 960
+                enterHBlank cpu bus rbufs fb (fromIntegral ln)
+                runLine False 272
+
+            dirty <- readIORef (saveDirty bus)
+            when (dirty > 0) $
+                if dirty == 1
+                    then writeIORef (saveDirty bus) 0 >> writeSaveFile bus savPath
+                    else writeIORef (saveDirty bus) (dirty - 1)
+
+            -- Smooth-pursuit retina motion pre-emphasis (temporal edge overshoot on moving pixels)
+            let preEmphasize !idx
+                    | idx == 38400 = pure ()
+                    | otherwise = do
+                        cur  <- SMV.unsafeRead fb idx
+                        prev <- SMV.unsafeRead prevFb idx
+                        SMV.unsafeWrite prevFb idx cur
+                        let !outPx
+                                | cur == prev = cur
+                                | otherwise =
+                                    let !cR = fromIntegral ((cur `shiftR` 16) .&. 0xFF) :: Int
+                                        !cG = fromIntegral ((cur `shiftR` 8)  .&. 0xFF) :: Int
+                                        !cB = fromIntegral (cur .&. 0xFF) :: Int
+                                        !pR = fromIntegral ((prev `shiftR` 16) .&. 0xFF) :: Int
+                                        !pG = fromIntegral ((prev `shiftR` 8)  .&. 0xFF) :: Int
+                                        !pB = fromIntegral (prev .&. 0xFF) :: Int
+                                        !oR = fromIntegral (max 0 (min 255 (cR + ((cR - pR) `shiftR` 3)))) :: Word32
+                                        !oG = fromIntegral (max 0 (min 255 (cG + ((cG - pG) `shiftR` 3)))) :: Word32
+                                        !oB = fromIntegral (max 0 (min 255 (cB + ((cB - pB) `shiftR` 3)))) :: Word32
+                                    in 0xFF000000 .|. (oR `shiftL` 16) .|. (oG `shiftL` 8) .|. oB
+                        pokeElemOff (castPtr fbBytesPtr :: Ptr Word32) idx outPx
+                        preEmphasize (idx + 1)
+            preEmphasize 0
+            SDL.updateTexture texture Nothing fbBytes (240 * 4)
+            SDL.clear renderer
+            SDL.copy renderer texture Nothing Nothing
+            SDL.present renderer
+
+            -- Drain audio samples strictly every frame
+            revSamples <- readIORef (audioSamples bus)
+            writeIORef (audioSamples bus) []
+
+            if audioDev > 0
+                then do
+                    when (not (null revSamples)) $ do
+                        let samples = reverse revSamples
+                        withArrayLen samples $ \len ptr ->
+                            void $ RawAudio.queueAudio audioDev (castPtr ptr) (fromIntegral (len * 2))
+                    -- Dynamic Rate Control (DRC): steer audio resampling ratio to lock 59.73 Hz GBA to 48 kHz DAC
+                    queuedNow <- RawAudio.getQueuedAudioSize audioDev
+                    let !errBytes = (4096 :: Int) - fromIntegral queuedNow
+                        !adj      = max (-3) (min 3 (errBytes `div` 1024))
+                        !newRate  = fromIntegral (375 + adj) :: Word32
+                    writeIORef (audioRateNum bus) newRate
+
+                    let syncAudio = do
+                            queued <- RawAudio.getQueuedAudioSize audioDev
+                            when (queued > 10240) $ do
+                                SDL.delay 1
+                                syncAudio
+                    syncAudio
+                    syncAudio
+                else do
+                    frameEnd <- SDL.ticks
+                    let elapsed = frameEnd - frameStart
+                    when (elapsed < 16) $
+                        SDL.delay (16 - elapsed)
+
+            if quit then pure () else frameLoop (frame + 1)
+
+        runLine :: Bool -> Int -> IO ()
+        runLine isDraw totalCycles = go totalCycles 0
+          where
+            go remaining acc
+                | remaining <= 0 =
+                    when (acc > 0) $ void $ stepTimers bus (fromIntegral acc)
+                | otherwise = do
+                    stalls <- readIORef (dmaStallCycles bus)
+                    if stalls > 0
+                        then do
+                            let takeStall = min remaining stalls
+                                acc'      = acc + takeStall
+                            writeIORef (dmaStallCycles bus) (stalls - takeStall)
+                            if acc' >= 64
+                                then do
+                                    _ <- stepTimers bus (fromIntegral acc')
+                                    go (remaining - takeStall) 0
+                                else go (remaining - takeStall) acc'
+                        else do
+                            isHalted <- readIORef (halted bus)
+                            if isHalted
+                                then void $ stepTimers bus (fromIntegral (acc + remaining))
+                                else do
+                                    when isDraw $ writeIORef (scanlineCycle bus) (totalCycles - remaining)
+                                    (ok, cycles) <- stepCPU cpu bus
+                                    if not ok
+                                        then when (acc > 0) $ void $ stepTimers bus (fromIntegral acc)
+                                        else do
+                                            let used = max 1 cycles
+                                                acc' = acc + used
+                                            if acc' >= 64
+                                                then do
+                                                    _ <- stepTimers bus (fromIntegral acc')
+                                                    go (remaining - used) 0
+                                                else go (remaining - used) acc'
+
+    frameLoop 0
+    writeSaveFile bus savPath
+    SDL.destroyTexture texture
+    SDL.destroyRenderer renderer
+    SDL.destroyWindow window
+    free fbBytesPtr
+    SDL.quit
+
+isQuitEvent :: SDL.EventPayload -> Bool
+isQuitEvent SDL.QuitEvent = True
+isQuitEvent _             = False
+
+-- | Poll live keyboard state + latch any KeyDown events from this frame so fast taps never drop.
+updateJoypad :: Bus -> [SDL.Event] -> IO ()
+updateJoypad Bus{..} events = do
+    keyState <- SDL.getKeyboardState
+    let pressedScancodes =
+            [ SDL.keysymScancode (SDL.keyboardEventKeysym ke)
+            | ev <- events
+            , SDL.KeyboardEvent ke <- [SDL.eventPayload ev]
+            , SDL.keyboardEventKeyMotion ke == SDL.Pressed
+            ]
+        isDown sc = keyState sc || elem sc pressedScancodes
+        keys =
+            [ (SDL.ScancodeZ,         0) -- A
+            , (SDL.ScancodeX,         1) -- B
+            , (SDL.ScancodeBackspace, 2) -- Select
+            , (SDL.ScancodeReturn,    3) -- Start
+            , (SDL.ScancodeRight,     4) -- Right
+            , (SDL.ScancodeLeft,      5) -- Left
+            , (SDL.ScancodeUp,        6) -- Up
+            , (SDL.ScancodeDown,      7) -- Down
+            , (SDL.ScancodeS,         8) -- R
+            , (SDL.ScancodeA,         9) -- L
+            ]
+        val = foldr (\(sc, bitIdx) acc -> if isDown sc then clearBit acc bitIdx else setBit acc bitIdx) (0x03FF :: Word16) keys
+    MV.write ioRegs 0x130 (fromIntegral val :: Word8)
+    MV.write ioRegs 0x131 (fromIntegral (val `div` 256) :: Word8)
+
+    case cartSensorType of
+        SensorSolar -> do
+            when (elem SDL.ScancodeLeftBracket pressedScancodes) $ do
+                lvl <- readIORef solarLevel
+                writeIORef solarLevel (max 0 (lvl - 16))
+            when (elem SDL.ScancodeRightBracket pressedScancodes) $ do
+                lvl <- readIORef solarLevel
+                writeIORef solarLevel (min 255 (lvl + 16))
+        SensorGyro -> do
+            let gVal
+                    | isDown SDL.ScancodeQ = 0x06C0 + 0x0260
+                    | isDown SDL.ScancodeW = 0x06C0 - 0x0260
+                    | otherwise            = 0x06C0
+            writeIORef gyroSample gVal
+        SensorTilt -> do
+            let tx
+                    | isDown SDL.ScancodeJ = 0x03A0 - 0x0140
+                    | isDown SDL.ScancodeL = 0x03A0 + 0x0140
+                    | otherwise            = 0x03A0
+                ty
+                    | isDown SDL.ScancodeI = 0x03A0 - 0x0140
+                    | isDown SDL.ScancodeK = 0x03A0 + 0x0140
+                    | otherwise            = 0x03A0
+            writeIORef tiltX tx
+            writeIORef tiltY ty
+        SensorNone -> pure ()

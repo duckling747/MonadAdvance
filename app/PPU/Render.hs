@@ -8,7 +8,7 @@ module PPU.Render
     , renderScanlineRange
     ) where
 
-import Control.Monad (foldM, when)
+import Control.Monad (when)
 import Data.Bits ((.&.), (.|.), complement, shiftL, shiftR, testBit)
 import Data.Foldable (forM_)
 import Data.Int (Int16, Int32)
@@ -246,50 +246,60 @@ renderScanlineRange bus RenderBuffers{..} fb y xStart xEnd =
                 evy = min 16
                     (fromIntegral (bldyRaw .&. 0x1F) :: Int)
 
-            -- Compose visible candidates across [xStart, xEnd) in actual priority order.
+            -- Compose visible candidates across [xStart, xEnd) in actual priority order (unrolled, zero foldM closures).
+            let checkBgTop !bg !x !m !tp !tt !topBit !topC !topSemi = do
+                    let !i = bg * 240 + x
+                    pres <- MV.unsafeRead bgPresent i
+                    if pres && testBit m bg
+                        then do
+                            p <- MV.unsafeRead bgPrio i
+                            if p < tp || (p == tp && bg < tt)
+                                then do
+                                    c <- MV.unsafeRead bgColor i
+                                    pure (p, bg, bg, c, False)
+                                else pure (tp, tt, topBit, topC, topSemi)
+                        else pure (tp, tt, topBit, topC, topSemi)
+
+                checkBgSec !bg !x !m !tp !tt !sp !st !secBit !secC = do
+                    let !i = bg * 240 + x
+                    pres <- MV.unsafeRead bgPresent i
+                    if pres && testBit m bg
+                        then do
+                            p <- MV.unsafeRead bgPrio i
+                            let !gtTop = p > tp || (p == tp && bg > tt)
+                                !ltSec = p < sp || (p == sp && bg < st)
+                            if gtTop && ltSec
+                                then do
+                                    c <- MV.unsafeRead bgColor i
+                                    pure (p, bg, bg, c)
+                                else pure (sp, st, secBit, secC)
+                        else pure (sp, st, secBit, secC)
+
             forM_ [xStart .. xEnd - 1] $ \x -> do
                 oC <- MV.unsafeRead objColor x
                 oP <- MV.unsafeRead objPrio x
                 oS <- MV.unsafeRead objSemi x
                 m  <- MV.unsafeRead winMask x
 
-                let objVis = testBit dispcnt 12 && oP < 4 && testBit m 4
-                    initTop = if objVis then (oP, -1, 4, oC, oS)
-                                        else (4, 6, 5, backdrop, False)
+                let !objVis = testBit dispcnt 12 && oP < 4 && testBit m 4
+                    (!tp0, !tt0, !topBit0, !topC0, !topSemi0) =
+                        if objVis then (oP, -1, 4, oC, oS)
+                                  else (4, 6, 5, backdrop, False)
 
-                    pickTop cur@(tp, tt, _, _, _) bg = do
-                        let i = bg * 240 + x
-                        pres <- MV.unsafeRead bgPresent i
-                        if pres && testBit m bg
-                            then do
-                                c <- MV.unsafeRead bgColor i
-                                p <- MV.unsafeRead bgPrio i
-                                pure $ if (p, bg) < (tp, tt)
-                                    then (p, bg, bg, c, False)
-                                    else cur
-                            else pure cur
+                (!tp1, !tt1, !topBit1, !topC1, !topSemi1) <- checkBgTop 0 x m tp0 tt0 topBit0 topC0 topSemi0
+                (!tp2, !tt2, !topBit2, !topC2, !topSemi2) <- checkBgTop 1 x m tp1 tt1 topBit1 topC1 topSemi1
+                (!tp3, !tt3, !topBit3, !topC3, !topSemi3) <- checkBgTop 2 x m tp2 tt2 topBit2 topC2 topSemi2
+                (!tp,  !tt,  !topBit,  !topC,  !topSemi)  <- checkBgTop 3 x m tp3 tt3 topBit3 topC3 topSemi3
 
-                (tp, tt, topBit, topC, topSemi) <- foldM pickTop initTop [0..3]
-
-                let initSec0 = (4, 6, 5, backdrop)
-                    initSec =
-                        if topBit /= 4 && objVis && (oP, -1) > (tp, tt)
+                let (!sp0, !st0, !secBit0, !secC0) =
+                        if topBit /= 4 && objVis && (oP > tp || (oP == tp && -1 > tt))
                             then (oP, -1, 4, oC)
-                            else initSec0
+                            else (4, 6, 5, backdrop)
 
-                    pickSec cur@(sp, st, _, _) bg = do
-                        let i = bg * 240 + x
-                        pres <- MV.unsafeRead bgPresent i
-                        if pres && testBit m bg
-                            then do
-                                c <- MV.unsafeRead bgColor i
-                                p <- MV.unsafeRead bgPrio i
-                                pure $ if (p, bg) > (tp, tt) && (p, bg) < (sp, st)
-                                    then (p, bg, bg, c)
-                                    else cur
-                            else pure cur
-
-                (_, _, secBit, secC) <- foldM pickSec initSec [0..3]
+                (!sp1, !st1, !secBit1, !secC1) <- checkBgSec 0 x m tp tt sp0 st0 secBit0 secC0
+                (!sp2, !st2, !secBit2, !secC2) <- checkBgSec 1 x m tp tt sp1 st1 secBit1 secC1
+                (!sp3, !st3, !secBit3, !secC3) <- checkBgSec 2 x m tp tt sp2 st2 secBit2 secC2
+                (_,    _,    !secBit,  !secC)  <- checkBgSec 3 x m tp tt sp3 st3 secBit3 secC3
 
                 let hasSecond = topBit /= 5 && secBit <= 5 && testBit bldcnt (8 + secBit)
                     forceSemi = topBit == 4 && topSemi && hasSecond
@@ -328,10 +338,10 @@ pushBgPixel
     -> IOVector Bool
     -> Int -> Word32 -> Int -> Int -> IO ()
 pushBgPixel bgColor bgPrio bgPresent x col prio layer = do
-    let i = layer * 240 + x
-    MV.write bgColor i col
-    MV.write bgPrio i prio
-    MV.write bgPresent i True
+    let !i = layer * 240 + x
+    MV.unsafeWrite bgColor i col
+    MV.unsafeWrite bgPrio i prio
+    MV.unsafeWrite bgPresent i True
 
 computeWindowMask :: Bus -> Word16 -> Int -> IOVector Word8 -> IO ()
 computeWindowMask bus dispcnt y mask = do

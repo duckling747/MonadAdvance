@@ -860,8 +860,11 @@ stepTimers bus@Bus{..} totalCycles = sliceLoop totalCycles False
   where
     nextTimerOverflow :: IO Word32
     nextTimerOverflow = do
-        distances <- mapM cyclesToOverflow [0..3]
-        pure (minimum (maxBound : distances))
+        !d0 <- cyclesToOverflow 0
+        !d1 <- cyclesToOverflow 1
+        !d2 <- cyclesToOverflow 2
+        !d3 <- cyclesToOverflow 3
+        pure (min (min d0 d1) (min d2 d3))
 
     cyclesToOverflow :: Int -> IO Word32
     cyclesToOverflow t = do

@@ -60,13 +60,7 @@ data CPU = CPU
     , bankAbt :: IOVector Word32
     , bankUnd       :: IOVector Word32
     , spsr          :: IOVector Word32
-    , prevFetchPC   :: IORef Word32
-    , prefetchSlots :: IORef Int
-    , pipeValid     :: IORef Bool
-    , pipeThumb     :: IORef Bool
-    , pipePc        :: IORef Word32
-    , pipeOp0       :: IORef Word32
-    , pipeOp1       :: IORef Word32
+    , pipeState     :: IOVector Word32
     }
 
 parseMode :: Word32 -> CpuMode
@@ -101,13 +95,9 @@ newCPU = do
     bankAbt <- MV.replicate 2 0
     bankUnd <- MV.replicate 2 0
     spsr          <- MV.replicate 6 0
-    prevFetchPC   <- newIORef 0xFFFFFFFF
-    prefetchSlots <- newIORef 0
-    pipeValid     <- newIORef False
-    pipeThumb     <- newIORef False
-    pipePc        <- newIORef 0xFFFFFFFF
-    pipeOp0       <- newIORef 0
-    pipeOp1       <- newIORef 0
+    pipeState     <- MV.replicate 7 0
+    MV.write pipeState 0 0xFFFFFFFF
+    MV.write pipeState 4 0xFFFFFFFF
 
     MV.write regs 13 0x03007F00
     MV.write regs 15 0x08000000
@@ -274,10 +264,12 @@ stepCPU cpu bus = do
             let isThumb = testBit flags 5
                 stepBytes = if isThumb then 2 else 4 :: Word32
                 region = fromIntegral (pc `shiftR` 24) :: Int
-            prevPc <- readIORef (prevFetchPC cpu)
-            pfSlots <- readIORef (prefetchSlots cpu)
-            let isSeq = pc == prevPc + stepBytes
-            writeIORef (prevFetchPC cpu) pc
+            let ps = pipeState cpu
+            prevPc <- MV.unsafeRead ps 0
+            pfSlotsW <- MV.unsafeRead ps 1
+            let pfSlots = fromIntegral pfSlotsW :: Int
+                isSeq = pc == prevPc + stepBytes
+            MV.unsafeWrite ps 0 pc
 
             (fetchWait, pfAfterFetch, sWaitVal) <-
                 if region >= 0x08 && region <= 0x0D
@@ -306,8 +298,8 @@ stepCPU cpu bus = do
                             then do
                                 let internal = max 0 (baseCyc - 1)
                                     gained   = internal `div` max 1 sWaitVal
-                                writeIORef (prefetchSlots cpu) (min 8 (pfAfterFetch + gained))
-                            else writeIORef (prefetchSlots cpu) 0
+                                MV.unsafeWrite ps 1 (fromIntegral (min 8 (pfAfterFetch + gained)))
+                            else MV.unsafeWrite ps 1 0
                     pure (baseCyc + fetchWait)
 
             let fetchStage addr =
@@ -315,28 +307,29 @@ stepCPU cpu bus = do
                         then fromIntegral <$> read16 bus addr
                         else read32 bus addr
 
-            pVal <- readIORef (pipeValid cpu)
-            pThm <- readIORef (pipeThumb cpu)
-            pAddr <- readIORef (pipePc cpu)
+            pValW <- MV.unsafeRead ps 2
+            pThmW <- MV.unsafeRead ps 3
+            pAddr <- MV.unsafeRead ps 4
+            let thumbW = if isThumb then 1 else 0 :: Word32
             (opcode, refillExtra) <-
-                if pVal && pThm == isThumb && pAddr == pc
+                if pValW == 1 && pThmW == thumbW && pAddr == pc
                     then do
-                        op0 <- readIORef (pipeOp0 cpu)
-                        op1 <- readIORef (pipeOp1 cpu)
+                        op0 <- MV.unsafeRead ps 5
+                        op1 <- MV.unsafeRead ps 6
                         op2 <- fetchStage (pc + stepBytes * 2)
-                        writeIORef (pipePc cpu) (pc + stepBytes)
-                        writeIORef (pipeOp0 cpu) op1
-                        writeIORef (pipeOp1 cpu) op2
+                        MV.unsafeWrite ps 4 (pc + stepBytes)
+                        MV.unsafeWrite ps 5 op1
+                        MV.unsafeWrite ps 6 op2
                         pure (op0, 0)
                     else do
                         op0 <- fetchStage pc
                         op1 <- fetchStage (pc + stepBytes)
                         op2 <- fetchStage (pc + stepBytes * 2)
-                        writeIORef (pipeValid cpu) True
-                        writeIORef (pipeThumb cpu) isThumb
-                        writeIORef (pipePc cpu) (pc + stepBytes)
-                        writeIORef (pipeOp0 cpu) op1
-                        writeIORef (pipeOp1 cpu) op2
+                        MV.unsafeWrite ps 2 1
+                        MV.unsafeWrite ps 3 thumbW
+                        MV.unsafeWrite ps 4 (pc + stepBytes)
+                        MV.unsafeWrite ps 5 op1
+                        MV.unsafeWrite ps 6 op2
                         pure (op0, 2)
 
             if isThumb

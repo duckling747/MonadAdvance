@@ -31,6 +31,7 @@ import Data.Foldable (forM_)
 import Data.Vector.Unboxed (Vector)
 import Data.Vector.Unboxed qualified as V
 import Data.Vector.Unboxed.Mutable (IOVector)
+import Data.Vector.Storable.Mutable qualified as SMV
 import Data.Vector.Unboxed.Mutable qualified as MV
 import Control.Monad (when, forM)
 
@@ -90,7 +91,8 @@ data Bus = Bus
     , audioDebugCount :: IORef Int
     , audioOverflowDebugCount :: IORef Int
     , audioTraceCount :: IORef Int
-    , audioSamples  :: IORef [Int16]
+    , audioBuf      :: SMV.IOVector Int16
+    , audioBufLen   :: IORef Int
     , audioCycleSub :: IORef Word32
     , audioRateNum  :: IORef Word32
     , psgPhase1     :: IORef Double
@@ -188,7 +190,8 @@ newBus cart = do
     audioDebugCount <- newIORef 0
     audioOverflowDebugCount <- newIORef 0
     audioTraceCount <- newIORef 0
-    audioSamples  <- newIORef []
+    audioBuf      <- SMV.replicate 8192 0
+    audioBufLen   <- newIORef 0
     audioCycleSub <- newIORef 0
     audioRateNum  <- newIORef 375
     psgPhase1     <- newIORef 0
@@ -1119,7 +1122,7 @@ stepAudioMixer bus@Bus{..} cycles = do
         sndCntX <- read16 bus 0x04000084
 
         if not (testBit sndCntX 7)
-            then writeIORef' audioSamples []
+            then writeIORef' audioBufLen 0
             else do
                 sndCntL <- read16 bus 0x04000080
                 sndCntH <- read16 bus 0x04000082
@@ -1186,9 +1189,9 @@ stepAudioMixer bus@Bus{..} cycles = do
 
                     masterL = (fromIntegral ((sndCntL `shiftR` 4) .&. 0x7) + 1.0) / 8.0 :: Double
                     masterR = (fromIntegral (sndCntL .&. 0x7) + 1.0) / 8.0 :: Double
-                let genOneSample :: [Int16] -> Word32 -> IO [Int16]
-                    genOneSample acc 0 = pure acc
-                    genOneSample acc n = do
+                let genOneSample :: Int -> Word32 -> IO Int
+                    genOneSample !idx 0 = pure idx
+                    genOneSample !idx n = do
                         p1 <- readIORef psgPhase1
                         let (!p1w, !c1) = evalSquare8x p1 freq1 duty1 vol1
                         writeIORef' psgPhase1 p1w
@@ -1346,11 +1349,16 @@ stepAudioMixer bus@Bus{..} cycles = do
                         let !sL       = round (outL * 31000.0) :: Int16
                             !sR       = round (outR * 31000.0) :: Int16
 
-                        genOneSample (sR : sL : acc) (n - 1)
+                        if idx + 1 < 8192
+                            then do
+                                SMV.unsafeWrite audioBuf idx sL
+                                SMV.unsafeWrite audioBuf (idx + 1) sR
+                                genOneSample (idx + 2) (n - 1)
+                            else pure idx
 
-                prevSamples <- readIORef audioSamples
-                nextSamples <- genOneSample prevSamples samples
-                writeIORef' audioSamples nextSamples
+                prevLen <- readIORef audioBufLen
+                nextLen <- genOneSample prevLen samples
+                writeIORef' audioBufLen nextLen
 
 runVBlankDma :: Bus -> IO ()
 runVBlankDma bus = forM_ (enumFromTo 0 3) $ \ch -> runDmaChannel bus ch 1

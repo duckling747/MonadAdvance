@@ -14,7 +14,6 @@ import Data.IORef (readIORef, writeIORef)
 import Data.Vector.Storable.Mutable qualified as SMV
 import Data.Vector.Unboxed.Mutable qualified as MV
 import Data.Word (Word8, Word16, Word32)
-import Foreign.Marshal.Array (withArrayLen)
 import Foreign.Marshal.Utils (with)
 import Foreign.Storable (pokeElemOff)
 import Foreign.Ptr (Ptr, castPtr, nullFunPtr, nullPtr)
@@ -133,16 +132,15 @@ runSdlEmulator savPath cart = do
             SDL.copy renderer texture Nothing Nothing
             SDL.present renderer
 
-            -- Drain audio samples strictly every frame
-            revSamples <- readIORef (audioSamples bus)
-            writeIORef (audioSamples bus) []
+            -- Drain audio samples strictly every frame (zero-copy Storable buffer)
+            sampleCount <- readIORef (audioBufLen bus)
+            writeIORef (audioBufLen bus) 0
 
             if audioDev > 0
                 then do
-                    when (not (null revSamples)) $ do
-                        let samples = reverse revSamples
-                        withArrayLen samples $ \len ptr ->
-                            void $ RawAudio.queueAudio audioDev (castPtr ptr) (fromIntegral (len * 2))
+                    when (sampleCount > 0) $
+                        SMV.unsafeWith (audioBuf bus) $ \ptr ->
+                            void $ RawAudio.queueAudio audioDev (castPtr ptr) (fromIntegral (sampleCount * 2))
                     -- Dynamic Rate Control (DRC): steer audio resampling ratio to lock 59.73 Hz GBA to 48 kHz DAC
                     queuedNow <- RawAudio.getQueuedAudioSize audioDev
                     let !errBytes = (8192 :: Int) - fromIntegral queuedNow

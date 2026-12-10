@@ -168,8 +168,8 @@ newBus cart = do
     dsHistB       <- MV.replicate 8 0
     dsPosA        <- newIORef 0
     dsPosB        <- newIORef 0
-    xfeedBufL     <- MV.replicate 16 0
-    xfeedBufR     <- MV.replicate 16 0
+    xfeedBufL     <- MV.replicate 32 0
+    xfeedBufR     <- MV.replicate 32 0
     xfeedIdx      <- newIORef 0
     hlePos        <- MV.replicate 12 0
     hleLastWav    <- MV.replicate 12 0
@@ -1295,29 +1295,53 @@ stepAudioMixer bus@Bus{..} cycles = do
                         dcOutL  <- readIORef bassStateL
                         dcOutR  <- readIORef bassStateR
                         lp1L    <- readIORef lpFilterL
-                        lp1R    <- readIORef lpFilterR
+                        xfIdx   <- readIORef xfeedIdx
+                        envFastL <- MV.read dsHistA 2
+                        envSlowL <- MV.read dsHistA 3
+                        envFastR <- MV.read dsHistB 2
+                        envSlowR <- MV.read dsHistB 3
 
                         let !noDcL    = dryL - prevInL + 0.999 * dcOutL
                             !noDcR    = dryR - prevInR + 0.999 * dcOutR
-                            !cleanL   = lp1L + 0.48 * (noDcL - lp1L)
-                            !cleanR   = lp1R + 0.48 * (noDcR - lp1R)
-                            !mid      = 0.5 * (cleanL + cleanR)
-                            !side     = 0.5 * (cleanL - cleanR)
-                            !wideL    = mid + side * 1.10
-                            !wideR    = mid - side * 1.10
+                            !bassMono = lp1L + 0.021 * (0.5 * (noDcL + noDcR) - lp1L)
+                            !highL    = noDcL - bassMono
+                            !highR    = noDcR - bassMono
+                            !haasIdx  = (xfIdx - 26) .&. 31
+
+                        !haasDelL <- MV.read xfeedBufL haasIdx
+                        !haasDelR <- MV.read xfeedBufR haasIdx
+                        MV.write xfeedBufL xfIdx highL
+                        MV.write xfeedBufR xfIdx highR
+
+                        let !fusedL    = bassMono + highL + 0.24 * haasDelR
+                            !fusedR    = bassMono + highR + 0.24 * haasDelL
+                            !absL      = abs fusedL
+                            !absR      = abs fusedR
+                            !fastL'    = envFastL + 0.018 * (absL - envFastL)
+                            !slowL'    = envSlowL + 0.00075 * (absL - envSlowL)
+                            !fastR'    = envFastR + 0.018 * (absR - envFastR)
+                            !slowR'    = envSlowR + 0.00075 * (absR - envSlowR)
+                            !onsetL    = max 0.0 (fastL' - slowL')
+                            !onsetR    = max 0.0 (fastR' - slowR')
+                            !shapedL   = fusedL * (1.0 + 0.45 * onsetL)
+                            !shapedR   = fusedR * (1.0 + 0.45 * onsetR)
                             softClip x
                                 | x >  0.88 =  0.88 + 0.12 * tanh ((x - 0.88) / 0.12)
                                 | x < -0.88 = -0.88 - 0.12 * tanh ((-x - 0.88) / 0.12)
                                 | otherwise = x
-                            !outL     = softClip wideL
-                            !outR     = softClip wideR
+                            !outL     = softClip shapedL
+                            !outR     = softClip shapedR
 
                         writeIORef' dcPrevInL dryL
                         writeIORef' dcPrevInR dryR
                         writeIORef' bassStateL noDcL
                         writeIORef' bassStateR noDcR
-                        writeIORef' lpFilterL cleanL
-                        writeIORef' lpFilterR cleanR
+                        writeIORef' lpFilterL bassMono
+                        writeIORef' xfeedIdx ((xfIdx + 1) .&. 31)
+                        MV.write dsHistA 2 fastL'
+                        MV.write dsHistA 3 slowL'
+                        MV.write dsHistB 2 fastR'
+                        MV.write dsHistB 3 slowR'
 
                         let !sL       = round (outL * 31000.0) :: Int16
                             !sR       = round (outR * 31000.0) :: Int16

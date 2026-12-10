@@ -35,6 +35,7 @@ import Data.Vector.Unboxed.Mutable qualified as MV
 import Data.Word (Word8, Word16, Word32)
 import Memory.Bus
     ( Bus(..)
+    , iwram
     , read8
     , read16
     , read32
@@ -260,7 +261,14 @@ stepCPU cpu bus = do
                     when ((ifL .|. ifH) /= 0) $ do
                         ieL <- MV.unsafeRead (ioRegs bus) 0x200
                         ieH <- MV.unsafeRead (ioRegs bus) 0x201
-                        when (((ieL .&. ifL) .|. (ieH .&. ifH)) /= 0) $ triggerIRQ cpu
+                        let activeL = ieL .&. ifL
+                            activeH = ieH .&. ifH
+                        when ((activeL .|. activeH) /= 0) $ do
+                            bL <- read8 bus 0x03007FF8
+                            bH <- read8 bus 0x03007FF9
+                            write8 bus 0x03007FF8 (bL .|. activeL)
+                            write8 bus 0x03007FF9 (bH .|. activeH)
+                            triggerIRQ cpu
             pc <- getReg cpu 15
             flags <- MV.unsafeRead (cpsr cpu) 0
             let isThumb = testBit flags 5
@@ -810,7 +818,20 @@ executeSwi cpu bus pc instrLen num = do
     let nextPc = pc + instrLen
     case num of
         -- SoftReset
-        0x00 -> setReg cpu 15 0x08000000
+        0x00 -> do
+            bootFlag <- read8 bus 0x03007FFA
+            MV.set (MV.slice 0x7E00 0x200 (iwram bus)) 0
+            writeCPSR cpu 0x0000001F
+            forM_ [0..12] $ \r -> setReg cpu r 0
+            setReg cpu 13 0x03007F00
+            setReg cpu 14 0
+            MV.write (bankUsr cpu) 5 0x03007F00
+            MV.write (bankUsr cpu) 6 0
+            MV.write (bankIrq cpu) 0 0x03007FA0
+            MV.write (bankIrq cpu) 1 0
+            MV.write (bankSvc cpu) 0 0x03007FE0
+            MV.write (bankSvc cpu) 1 0
+            setReg cpu 15 (if bootFlag /= 0 then 0x02000000 else 0x08000000)
 
         -- RegisterRamReset
         0x01 -> do
@@ -827,16 +848,16 @@ executeSwi cpu bus pc instrLen num = do
         0x04 -> do
             discard <- getReg cpu 0
             mask <- fromIntegral <$> getReg cpu 1 :: IO Word16
-            biosIf <- read16 bus 0x03007FF8
-            when (discard /= 0) $
+            when (discard /= 0) $ do
+                biosIf <- read16 bus 0x03007FF8
                 write16 bus 0x03007FF8 (biosIf .&. complement mask)
+                setReg cpu 0 0
             curBiosIf <- read16 bus 0x03007FF8
             if (curBiosIf .&. mask) /= 0
                 then do
                     write16 bus 0x03007FF8 (curBiosIf .&. complement mask)
                     setReg cpu 15 nextPc
                 else do
-                    setReg cpu 0 0
                     flags <- MV.unsafeRead (cpsr cpu) 0
                     writeCPSR cpu (clearBit flags 7)
                     write16 bus 0x04000208 1
@@ -844,9 +865,16 @@ executeSwi cpu bus pc instrLen num = do
 
         -- VBlankIntrWait
         0x05 -> do
-            setReg cpu 0 1
-            setReg cpu 1 1
-            executeSwi cpu bus pc instrLen 0x04
+            curBiosIf <- read16 bus 0x03007FF8
+            if testBit curBiosIf 0
+                then do
+                    write16 bus 0x03007FF8 (clearBit curBiosIf 0)
+                    setReg cpu 15 nextPc
+                else do
+                    flags <- MV.unsafeRead (cpsr cpu) 0
+                    writeCPSR cpu (clearBit flags 7)
+                    write16 bus 0x04000208 1
+                    writeIORef (halted bus) True
 
         -- Div
         0x06 -> do
@@ -1010,9 +1038,94 @@ executeSwi cpu bus pc instrLen num = do
             setReg cpu 0 (truncate scaled :: Word32)
             setReg cpu 15 nextPc
 
+        -- Stop (low power mode; wakes on Keypad/GamePak/Serial IRQ)
+        0x03 -> do
+            writeIORef (halted bus) True
+            setReg cpu 15 nextPc
+
         -- GetBiosChecksum
         0x0D -> do
             setReg cpu 0 0xBAAE187F
+            setReg cpu 15 nextPc
+
+        -- SoundDriverInit (0x1A) / SoundDriverMode (0x1B) / SoundDriverMain (0x1C) / SoundDriverVSync (0x1D) / SoundChannelClear (0x1E)
+        0x1A -> do
+            sa <- getReg cpu 0
+            write32 bus 0x03007FF0 sa
+            setReg cpu 15 nextPc
+
+        0x1B -> setReg cpu 15 nextPc
+        0x1C -> setReg cpu 15 nextPc
+        0x1D -> setReg cpu 15 nextPc
+        0x1E -> setReg cpu 15 nextPc
+
+        -- SoundWhatever0..5 (0x20..0x24)
+        0x20 -> setReg cpu 15 nextPc
+        0x21 -> setReg cpu 15 nextPc
+        0x22 -> setReg cpu 15 nextPc
+        0x23 -> setReg cpu 15 nextPc
+        0x24 -> setReg cpu 15 nextPc
+
+        -- MultiBoot (returns 1 = failure/no slave connected)
+        0x25 -> do
+            setReg cpu 0 1
+            setReg cpu 15 nextPc
+
+        -- HardReset
+        0x26 -> do
+            resetRam bus 0x1F
+            writeCPSR cpu 0x0000001F
+            setReg cpu 13 0x03007F00
+            setReg cpu 14 0
+            setReg cpu 15 0x08000000
+
+        -- CustomHalt (writes r2 to HALTCNT 0x04000301)
+        0x27 -> do
+            val <- fromIntegral <$> getReg cpu 2 :: IO Word8
+            write8 bus 0x04000301 val
+            setReg cpu 15 nextPc
+
+        -- SoundDriverVSyncOff (0x28) / SoundDriverVSyncOn (0x29) / SoundGetJumpList (0x2A)
+        0x28 -> setReg cpu 15 nextPc
+        0x29 -> setReg cpu 15 nextPc
+        0x2A -> do
+            setReg cpu 0 0
+            setReg cpu 15 nextPc
+
+        -- BitUnPack
+        0x10 -> do
+            src  <- getReg cpu 0
+            dst  <- getReg cpu 1
+            info <- getReg cpu 2
+            srcLen   <- fromIntegral <$> read16 bus info :: IO Word32
+            srcWidth <- fromIntegral <$> read8 bus (info + 2) :: IO Int
+            dstWidth <- fromIntegral <$> read8 bus (info + 3) :: IO Int
+            dataOffRaw <- read32 bus (info + 4)
+            let dataOffset = dataOffRaw .&. 0x7FFFFFFF
+                zeroFlag   = testBit dataOffRaw 31
+                srcMask    = (1 `shiftL` srcWidth) - 1 :: Word32
+                go sOff dAddr outWord outBits
+                    | sOff >= srcLen = do
+                        when (outBits > 0) $
+                            write32 bus dAddr outWord
+                    | otherwise = do
+                        b <- fromIntegral <$> read8 bus (src + sOff) :: IO Word32
+                        let stepBits bitPos dA wA oB
+                                | bitPos >= 8 = go (sOff + 1) dA wA oB
+                                | otherwise = do
+                                    let unit = (b `shiftR` bitPos) .&. srcMask
+                                        val  = if unit == 0 && not zeroFlag
+                                               then 0
+                                               else unit + dataOffset
+                                        wA'  = wA .|. (val `shiftL` oB)
+                                        oB'  = oB + dstWidth
+                                    if oB' >= 32
+                                        then do
+                                            write32 bus dA wA'
+                                            stepBits (bitPos + srcWidth) (dA + 4) 0 0
+                                        else stepBits (bitPos + srcWidth) dA wA' oB'
+                        stepBits 0 dAddr outWord outBits
+            go 0 dst 0 0
             setReg cpu 15 nextPc
 
         -- LZ77UnCompWram / LZ77UnCompVram

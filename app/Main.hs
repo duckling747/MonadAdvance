@@ -145,14 +145,14 @@ runSdlEmulator savPath cart = do
                             void $ RawAudio.queueAudio audioDev (castPtr ptr) (fromIntegral (len * 2))
                     -- Dynamic Rate Control (DRC): steer audio resampling ratio to lock 59.73 Hz GBA to 48 kHz DAC
                     queuedNow <- RawAudio.getQueuedAudioSize audioDev
-                    let !errBytes = (4096 :: Int) - fromIntegral queuedNow
-                        !adj      = max (-3) (min 3 (errBytes `div` 1024))
+                    let !errBytes = (8192 :: Int) - fromIntegral queuedNow
+                        !adj      = if abs errBytes < 2048 then 0 else max (-1) (min 1 (errBytes `div` 2048))
                         !newRate  = fromIntegral (375 + adj) :: Word32
                     writeIORef (audioRateNum bus) newRate
 
                     let syncAudio = do
                             queued <- RawAudio.getQueuedAudioSize audioDev
-                            when (queued > 10240) $ do
+                            when (queued > 16384) $ do
                                 SDL.delay 1
                                 syncAudio
                     syncAudio

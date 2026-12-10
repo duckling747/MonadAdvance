@@ -520,8 +520,8 @@ write8 bus@Bus{..} addr val = case addr `shiftR` 24 of
                 MV.write waveRam (playBank * 16 + fromIntegral (off - 0x90)) val
         0x83 -> do
             MV.write ioRegs 0x83 (val .&. complement 0x88)
-            when (testBit val 3) $ writeIORef' fifoA [] >> writeIORef' latchA 0
-            when (testBit val 7) $ writeIORef' fifoB [] >> writeIORef' latchB 0
+            when (testBit val 3) $ writeIORef' fifoA []
+            when (testBit val 7) $ writeIORef' fifoB []
         0x84 ->
             if not (testBit val 7)
                 then do
@@ -563,12 +563,11 @@ write8 bus@Bus{..} addr val = case addr `shiftR` 24 of
         0xD3 -> do
             old <- MV.read ioRegs 0xD3
             MV.write ioRegs 0xD3 val
-            when (not (testBit old 7) && testBit val 7) $ do
+            let isFifo = testBit val 7 && ((val `shiftR` 4) .&. 3) == 3
+            when isFifo $ do
                 read32 bus 0x040000C8 >>= writeIORef' dma2Src
-                writeIORef' fifoB []
-                runFifoDma bus 2 0x040000A4
-            when (not (testBit val 7)) $
-                writeIORef' fifoB [] >> writeIORef' latchB 0
+                q <- readIORef fifoB
+                when (null q) $ runFifoDma bus 2 0x040000A4
             when (not (testBit old 7) && testBit val 7) $ runDmaIfTriggered bus 2
         0xDF -> do
             old <- MV.read ioRegs 0xDF
@@ -586,11 +585,6 @@ write8 bus@Bus{..} addr val = case addr `shiftR` 24 of
                     old <- MV.read timersReload t
                     let newReload = (old .&. 0x00FF) .|. (fromIntegral val `shiftL` 8)
                     MV.write timersReload t newReload
-                    when (t == 0 && newReload >= 0xF000) $ do
-                        cur <- read16 bus 0x04000100
-                        when (cur < newReload) $ do
-                            MV.write ioRegs 0x100 (fromIntegral newReload)
-                            MV.write ioRegs 0x101 (fromIntegral (newReload `shiftR` 8))
                 2 -> MV.write ioRegs (fromIntegral off) val
                 _ -> do
                     oldHigh <- MV.read ioRegs (fromIntegral off)
@@ -865,9 +859,10 @@ stepTimers bus@Bus{..} totalCycles = sliceLoop totalCycles False
     sliceLoop 0 anyIrq = pure anyIrq
     sliceLoop remCycles anyIrq = do
         sub <- readIORef audioCycleSub
+        rateNum <- readIORef audioRateNum
         timerDistance <- nextTimerOverflow
 
-        let untilSample = max 1 ((131072 - sub + 374) `div` 375)
+        let untilSample = max 1 ((131072 - sub + rateNum - 1) `div` max 1 rateNum)
             step = minimum
                 [ remCycles
                 , 308
@@ -971,13 +966,7 @@ onTimerAudioOverflow bus@Bus{..} timerIdx = do
             | dst == 0x040000A4 = runFifoDma bus 2 dst
             | otherwise = pure ()
 
-        pushHist histVec posRef fracRef s = do
-            idx <- readIORef posRef
-            let !v = fromIntegral s / 128.0 :: Double
-                !nextIdx = (idx + 1) .&. 7
-            MV.write histVec idx v
-            writeIORef' posRef nextIdx
-            writeIORef' fracRef 0
+        pushHist _histVec _posRef _fracRef _s = pure ()
 
         consumeFifo fifo histVec posRef fracRef latch dst = do
             q <- readIORef fifo
@@ -993,7 +982,7 @@ onTimerAudioOverflow bus@Bus{..} timerIdx = do
                     q2 <- readIORef fifo
                     case q2 of
                         s:rest -> writeIORef' latch s >> pushHist histVec posRef fracRef s >> writeIORef' fifo rest
-                        []     -> writeIORef' latch 0 >> pushHist histVec posRef fracRef (0 :: Int8)
+                        []     -> pure ()
 
     when (timerA == timerIdx) $
         consumeFifo fifoA dsHistA dsPosA dsFracA latchA 0x040000A0
@@ -1265,20 +1254,20 @@ stepAudioMixer bus@Bus{..} cycles = do
 
                         rawA <- readIORef latchA
                         rawB <- readIORef latchB
-                        prevDsA <- readIORef dsFracA
-                        prevDsB <- readIORef dsFracB
-                        st2A <- MV.read dsHistA 0
-                        st2B <- MV.read dsHistB 0
-                        let !targetA = fromIntegral rawA / 128.0 :: Double
-                            !targetB = fromIntegral rawB / 128.0 :: Double
-                            !d1A     = prevDsA + 0.42 * (targetA - prevDsA)
-                            !d1B     = prevDsB + 0.42 * (targetB - prevDsB)
-                            !la      = st2A + 0.42 * (d1A - st2A)
-                            !lb      = st2B + 0.42 * (d1B - st2B)
-                        writeIORef' dsFracA d1A
-                        writeIORef' dsFracB d1B
-                        MV.write dsHistA 0 la
-                        MV.write dsHistB 0 lb
+                        s1A  <- MV.read dsHistA 4
+                        s2A  <- MV.read dsHistA 5
+                        s1B  <- MV.read dsHistB 4
+                        s2B  <- MV.read dsHistB 5
+                        let !inA = fromIntegral rawA / 128.0 :: Double
+                            !inB = fromIntegral rawB / 128.0 :: Double
+                            !f1A = s1A + 0.52 * (inA - s1A)
+                            !la  = s2A + 0.52 * (f1A - s2A)
+                            !f1B = s1B + 0.52 * (inB - s1B)
+                            !lb  = s2B + 0.52 * (f1B - s2B)
+                        MV.write dsHistA 4 f1A
+                        MV.write dsHistA 5 la
+                        MV.write dsHistB 4 f1B
+                        MV.write dsHistB 5 lb
 
                         let psgL = masterL * psgGain *
                                 ( (if testBit sndCntL 4 then c1 else 0)
@@ -1301,83 +1290,37 @@ stepAudioMixer bus@Bus{..} cycles = do
                             dryL = psgL + dsL + (if testBit sndCntH 13 then pcmB else 0)
                             dryR = psgR + dsR + (if testBit sndCntH 12 then pcmB else 0)
 
-                        s1L <- readIORef dcPrevInL
-                        s1R <- readIORef dcPrevInR
-                        s2L <- readIORef lpFilterL
-                        s2R <- readIORef lpFilterR
+                        prevInL <- readIORef dcPrevInL
+                        prevInR <- readIORef dcPrevInR
+                        dcOutL  <- readIORef bassStateL
+                        dcOutR  <- readIORef bassStateR
+                        lp1L    <- readIORef lpFilterL
+                        lp1R    <- readIORef lpFilterR
 
-                        bL <- readIORef bassStateL
-                        bR <- readIORef bassStateR
+                        let !noDcL    = dryL - prevInL + 0.999 * dcOutL
+                            !noDcR    = dryR - prevInR + 0.999 * dcOutR
+                            !cleanL   = lp1L + 0.48 * (noDcL - lp1L)
+                            !cleanR   = lp1R + 0.48 * (noDcR - lp1R)
+                            !mid      = 0.5 * (cleanL + cleanR)
+                            !side     = 0.5 * (cleanL - cleanR)
+                            !wideL    = mid + side * 1.10
+                            !wideR    = mid - side * 1.10
+                            softClip x
+                                | x >  0.88 =  0.88 + 0.12 * tanh ((x - 0.88) / 0.12)
+                                | x < -0.88 = -0.88 - 0.12 * tanh ((-x - 0.88) / 0.12)
+                                | otherwise = x
+                            !outL     = softClip wideL
+                            !outR     = softClip wideR
 
-                        let -- 1. Smooth 2-pole analog anti-aliasing reconstruction
-                            !f1L      = s1L + 0.48 * (dryL - s1L)
-                            !f1R      = s1R + 0.48 * (dryR - s1R)
-                            !f2L      = s2L + 0.48 * (f1L - s2L)
-                            !f2R      = s2R + 0.48 * (f1R - s2R)
+                        writeIORef' dcPrevInL dryL
+                        writeIORef' dcPrevInR dryR
+                        writeIORef' bassStateL noDcL
+                        writeIORef' bassStateR noDcR
+                        writeIORef' lpFilterL cleanL
+                        writeIORef' lpFilterR cleanR
 
-                            -- 2. Sub-140 Hz tracker for Missing-Fundamental bass synthesis & mono-bass grounding
-                            !bassL    = bL + 0.018 * (f2L - bL)
-                            !bassR    = bR + 0.018 * (f2R - bR)
-                            !bassHarmL = 0.0
-                            !bassHarmR = 0.0
-
-                            -- 3. Fletcher-Munson ear-canal presence lift (~2-4 kHz band-pass boost)
-                            !presL    = 0.0
-                            !presR    = 0.0
-
-                            !neuroL   = f2L + bassHarmL + presL
-                            !neuroR   = f2R + bassHarmR + presR
-
-                            -- 4. Head-shadow M/S width + 0.54 ms Cochlear Haas-effect 3D precedence tap
-                        haasIdx <- readIORef xfeedIdx
-                        let !haasTap = (haasIdx + 32 - 26) .&. 31
-                        hDelR <- MV.read reverbBufR haasTap
-                        hDelL <- MV.read reverbBufL haasTap
-                        MV.write reverbBufL haasIdx neuroL
-                        MV.write reverbBufR haasIdx neuroR
-                        writeIORef' xfeedIdx ((haasIdx + 1) .&. 31)
-
-                        let !bassMid  = 0.5 * (bassL + bassR)
-                            !hiL      = neuroL - bassL
-                            !hiR      = neuroR - bassR
-                            !hiMid    = 0.5 * (hiL + hiR)
-                            !hiSide   = 0.5 * (hiL - hiR)
-                            !rawWideL = bassMid + hiMid * 0.96 + hiSide * 1.14 + hDelR * 0.08
-                            !rawWideR = bassMid + hiMid * 0.96 - hiSide * 1.14 + hDelL * 0.08
-
-                        -- 5. Cochlear nucleus transient onset enhancement (fast vs. slow envelope)
-                        fEnvL <- MV.read xfeedBufL 0
-                        sEnvL <- MV.read xfeedBufL 1
-                        fEnvR <- MV.read xfeedBufR 0
-                        sEnvR <- MV.read xfeedBufR 1
-                        let !absL     = abs rawWideL
-                            !absR     = abs rawWideR
-                            !fEnvL'   = fEnvL + 0.012 * (absL - fEnvL)
-                            !sEnvL'   = sEnvL + 0.0015 * (absL - sEnvL)
-                            !fEnvR'   = fEnvR + 0.012 * (absR - fEnvR)
-                            !sEnvR'   = sEnvR + 0.0015 * (absR - sEnvR)
-                            !onsetL   = max 0.0 (fEnvL' - sEnvL')
-                            !onsetR   = max 0.0 (fEnvR' - sEnvR')
-                            !wideL    = rawWideL * (1.0 + 0.22 * onsetL)
-                            !wideR    = rawWideR * (1.0 + 0.22 * onsetR)
-                            !warmL    = wideL
-                            !warmR    = wideR
-                            !clampedL = max (-1.0) (min 1.0 warmL)
-                            !clampedR = max (-1.0) (min 1.0 warmR)
-
-                        writeIORef' bassStateL bassL
-                        writeIORef' bassStateR bassR
-                        MV.write xfeedBufL 0 fEnvL'
-                        MV.write xfeedBufL 1 sEnvL'
-                        MV.write xfeedBufR 0 fEnvR'
-                        MV.write xfeedBufR 1 sEnvR'
-                        let !sL       = round (clampedL * 30000.0) :: Int16
-                            !sR       = round (clampedR * 30000.0) :: Int16
-
-                        writeIORef' dcPrevInL f1L
-                        writeIORef' dcPrevInR f1R
-                        writeIORef' lpFilterL f2L
-                        writeIORef' lpFilterR f2R
+                        let !sL       = round (outL * 31000.0) :: Int16
+                            !sR       = round (outR * 31000.0) :: Int16
 
                         genOneSample (sR : sL : acc) (n - 1)
 

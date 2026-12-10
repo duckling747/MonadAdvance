@@ -1,5 +1,5 @@
-# Revision history for haskell-gba
+# Revision history for monadadvance
 
-## 0.1.0.0 -- YYYY-mm-dd
+## 1.0.0.0 -- 2026-12-07
 
 * Alpha version. Released on an unsuspecting world.

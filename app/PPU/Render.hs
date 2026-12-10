@@ -177,60 +177,51 @@ renderScanlineRange bus RenderBuffers{..} fb y xStart xEnd =
                             else pure ()
 
                 3 ->
-                    if testBit dispcnt 10
-                        then forM_ [0..239] $ \x -> do
-                            m <- MV.read winMask x
-                            if testBit m 2
-                                then do
-                                    c <- bgr555ToArgb <$>
-                                        readVram16 bus ((y * 240 + x) * 2)
-                                    pushBgPixel bgColor bgPrio bgPresent
-                                        x c 0 2
-                                else pure ()
-                        else pure ()
+                    when (testBit dispcnt 10) $
+                        let goM3 !x
+                                | x >= 240 = pure ()
+                                | otherwise = do
+                                    m <- MV.unsafeRead winMask x
+                                    when (testBit m 2) $ do
+                                        c <- bgr555ToArgb <$> readVram16 bus ((y * 240 + x) * 2)
+                                        pushBgPixel bgColor bgPrio bgPresent x c 0 2
+                                    goM3 (x + 1)
+                        in goM3 0
 
                 4 ->
-                    if testBit dispcnt 10
-                        then do
-                            let pageBase =
-                                    if testBit dispcnt 4 then 0xA000 else 0
-
-                            forM_ [0..239] $ \x -> do
-                                m <- MV.read winMask x
-                                if testBit m 2
-                                    then do
-                                        idx <- fromIntegral <$>
-                                            MV.read (vram bus)
-                                                (pageBase + y * 240 + x)
-                                        c <- bgr555ToArgb <$>
-                                            readPal16 bus idx
-                                        pushBgPixel bgColor bgPrio bgPresent
-                                            x c 0 2
-                                    else pure ()
-                        else pure ()
+                    when (testBit dispcnt 10) $ do
+                        let pageBase = if testBit dispcnt 4 then 0xA000 else 0
+                            goM4 !x
+                                | x >= 240 = pure ()
+                                | otherwise = do
+                                    m <- MV.unsafeRead winMask x
+                                    when (testBit m 2) $ do
+                                        idx <- fromIntegral <$> MV.unsafeRead (vram bus) (pageBase + y * 240 + x)
+                                        c <- bgr555ToArgb <$> readPal16 bus idx
+                                        pushBgPixel bgColor bgPrio bgPresent x c 0 2
+                                    goM4 (x + 1)
+                        goM4 0
 
                 5 ->
-                    if testBit dispcnt 10
-                        then do
-                            let pageBase = if testBit dispcnt 4 then 0xA000 else 0
-                            pa <- fromIntegral <$> readIo16 bus 0x20 :: IO Int16
-                            pc <- fromIntegral <$> readIo16 bus 0x24 :: IO Int16
-                            startX <- readIORef (bg2RefX bus)
-                            startY <- readIORef (bg2RefY bus)
-                            forM_ [0..239] $ \x -> do
-                                m <- MV.read winMask x
-                                if testBit m 2
-                                    then do
+                    when (testBit dispcnt 10) $ do
+                        let pageBase = if testBit dispcnt 4 then 0xA000 else 0
+                        pa <- fromIntegral <$> readIo16 bus 0x20 :: IO Int16
+                        pc <- fromIntegral <$> readIo16 bus 0x24 :: IO Int16
+                        startX <- readIORef (bg2RefX bus)
+                        startY <- readIORef (bg2RefY bus)
+                        let goM5 !x
+                                | x >= 240 = pure ()
+                                | otherwise = do
+                                    m <- MV.unsafeRead winMask x
+                                    when (testBit m 2) $ do
                                         let x32 = fromIntegral x :: Int32
                                             tx = fromIntegral ((startX + fromIntegral pa * x32) `shiftR` 8) :: Int
                                             ty = fromIntegral ((startY + fromIntegral pc * x32) `shiftR` 8) :: Int
-                                        if tx >= 0 && tx < 160 && ty >= 0 && ty < 128
-                                            then do
-                                                c <- bgr555ToArgb <$> readVram16 bus (pageBase + (ty * 160 + tx) * 2)
-                                                pushBgPixel bgColor bgPrio bgPresent x c 0 2
-                                            else pure ()
-                                    else pure ()
-                        else pure ()
+                                        when (tx >= 0 && tx < 160 && ty >= 0 && ty < 128) $ do
+                                            c <- bgr555ToArgb <$> readVram16 bus (pageBase + (ty * 160 + tx) * 2)
+                                            pushBgPixel bgColor bgPrio bgPresent x c 0 2
+                                    goM5 (x + 1)
+                        goM5 0
 
                 _ -> pure ()
 
@@ -275,45 +266,49 @@ renderScanlineRange bus RenderBuffers{..} fb y xStart xEnd =
                                 else pure (sp, st, secBit, secC)
                         else pure (sp, st, secBit, secC)
 
-            forM_ [xStart .. xEnd - 1] $ \x -> do
-                oC <- MV.unsafeRead objColor x
-                oP <- MV.unsafeRead objPrio x
-                oS <- MV.unsafeRead objSemi x
-                m  <- MV.unsafeRead winMask x
+            let goComp !x
+                  | x >= xEnd = pure ()
+                  | otherwise = do
+                    oC <- MV.unsafeRead objColor x
+                    oP <- MV.unsafeRead objPrio x
+                    oS <- MV.unsafeRead objSemi x
+                    m  <- MV.unsafeRead winMask x
 
-                let !objVis = testBit dispcnt 12 && oP < 4 && testBit m 4
-                    (!tp0, !tt0, !topBit0, !topC0, !topSemi0) =
-                        if objVis then (oP, -1, 4, oC, oS)
-                                  else (4, 6, 5, backdrop, False)
+                    let !objVis = testBit dispcnt 12 && oP < 4 && testBit m 4
+                        (!tp0, !tt0, !topBit0, !topC0, !topSemi0) =
+                            if objVis then (oP, -1, 4, oC, oS)
+                                      else (4, 6, 5, backdrop, False)
 
-                (!tp1, !tt1, !topBit1, !topC1, !topSemi1) <- checkBgTop 0 x m tp0 tt0 topBit0 topC0 topSemi0
-                (!tp2, !tt2, !topBit2, !topC2, !topSemi2) <- checkBgTop 1 x m tp1 tt1 topBit1 topC1 topSemi1
-                (!tp3, !tt3, !topBit3, !topC3, !topSemi3) <- checkBgTop 2 x m tp2 tt2 topBit2 topC2 topSemi2
-                (!tp,  !tt,  !topBit,  !topC,  !topSemi)  <- checkBgTop 3 x m tp3 tt3 topBit3 topC3 topSemi3
+                    (!tp1, !tt1, !topBit1, !topC1, !topSemi1) <- checkBgTop 0 x m tp0 tt0 topBit0 topC0 topSemi0
+                    (!tp2, !tt2, !topBit2, !topC2, !topSemi2) <- checkBgTop 1 x m tp1 tt1 topBit1 topC1 topSemi1
+                    (!tp3, !tt3, !topBit3, !topC3, !topSemi3) <- checkBgTop 2 x m tp2 tt2 topBit2 topC2 topSemi2
+                    (!tp,  !tt,  !topBit,  !topC,  !topSemi)  <- checkBgTop 3 x m tp3 tt3 topBit3 topC3 topSemi3
 
-                let (!sp0, !st0, !secBit0, !secC0) =
-                        if topBit /= 4 && objVis && (oP > tp || (oP == tp && -1 > tt))
-                            then (oP, -1, 4, oC)
-                            else (4, 6, 5, backdrop)
+                    let (!sp0, !st0, !secBit0, !secC0) =
+                            if topBit /= 4 && objVis && (oP > tp || (oP == tp && -1 > tt))
+                                then (oP, -1, 4, oC)
+                                else (4, 6, 5, backdrop)
 
-                (!sp1, !st1, !secBit1, !secC1) <- checkBgSec 0 x m tp tt sp0 st0 secBit0 secC0
-                (!sp2, !st2, !secBit2, !secC2) <- checkBgSec 1 x m tp tt sp1 st1 secBit1 secC1
-                (!sp3, !st3, !secBit3, !secC3) <- checkBgSec 2 x m tp tt sp2 st2 secBit2 secC2
-                (_,    _,    !secBit,  !secC)  <- checkBgSec 3 x m tp tt sp3 st3 secBit3 secC3
+                    (!sp1, !st1, !secBit1, !secC1) <- checkBgSec 0 x m tp tt sp0 st0 secBit0 secC0
+                    (!sp2, !st2, !secBit2, !secC2) <- checkBgSec 1 x m tp tt sp1 st1 secBit1 secC1
+                    (!sp3, !st3, !secBit3, !secC3) <- checkBgSec 2 x m tp tt sp2 st2 secBit2 secC2
+                    (_,    _,    !secBit,  !secC)  <- checkBgSec 3 x m tp tt sp3 st3 secBit3 secC3
 
-                let hasSecond = topBit /= 5 && secBit <= 5 && testBit bldcnt (8 + secBit)
-                    forceSemi = topBit == 4 && topSemi && hasSecond
-                    doAlpha = testBit m 5 && hasSecond
-                              && (forceSemi || (bldMode == 1 && testBit bldcnt topBit))
-                    blended
-                        | doAlpha = applyAlpha eva evb topC secC
+                    let hasSecond = topBit /= 5 && secBit <= 5 && testBit bldcnt (8 + secBit)
+                        forceSemi = topBit == 4 && topSemi && hasSecond
+                        doAlpha = testBit m 5 && hasSecond
+                                  && (forceSemi || (bldMode == 1 && testBit bldcnt topBit))
+                        blended
+                            | doAlpha = applyAlpha eva evb topC secC
 
-                        | testBit m 5 && (bldMode == 2 || bldMode == 3)
-                          && evy > 0 && testBit bldcnt topBit =
-                            applyFade (bldMode == 2) evy topC
-                        | otherwise = topC
+                            | testBit m 5 && (bldMode == 2 || bldMode == 3)
+                              && evy > 0 && testBit bldcnt topBit =
+                                applyFade (bldMode == 2) evy topC
+                            | otherwise = topC
 
-                SMV.unsafeWrite fb (rowBase + x) blended
+                    SMV.unsafeWrite fb (rowBase + x) blended
+                    goComp (x + 1)
+            goComp xStart
 
             greenswap <- readIo16 bus 0x02
             when (testBit greenswap 0) $ do
@@ -376,10 +371,13 @@ computeWindowMask bus dispcnt y mask = do
                 x1L = fromIntegral ((w1h `shiftR` 8) .&. 0xFF) :: Int
                 x1R = fromIntegral (w1h .&. 0xFF) :: Int
 
-            when (win1En && inRange y1T y1B y) $
-                forM_ [0..239] $ \x -> when (inRange x1L x1R x) $ MV.unsafeWrite mask x w1Mask
-            when (win0En && inRange y0T y0B y) $
-                forM_ [0..239] $ \x -> when (inRange x0L x0R x) $ MV.unsafeWrite mask x w0Mask
+            let fillWin !x !xl !xr !wm
+                    | x >= 240 = pure ()
+                    | otherwise = do
+                        when (inRange xl xr x) $ MV.unsafeWrite mask x wm
+                        fillWin (x + 1) xl xr wm
+            when (win1En && inRange y1T y1B y) $ fillWin 0 x1L x1R w1Mask
+            when (win0En && inRange y0T y0B y) $ fillWin 0 x0L x0R w0Mask
 
 applyObjWindowMask :: Bus -> Word16 -> Int -> IOVector Word8 -> IOVector Bool -> IO ()
 applyObjWindowMask bus dispcnt y mask objWin = do
@@ -413,15 +411,16 @@ applyObjWindowMask bus dispcnt y mask objWin = do
         inW0 = win0En && inRange y0T y0B y
         inW1 = win1En && inRange y1T y1B y
 
-    forM_ [0..239] $ \x -> do
-        isOw <- MV.read objWin x
-
-        let insideW0 = inW0 && inRange x0L x0R x
-            insideW1 = inW1 && inRange x1L x1R x
-
-        if isOw && not insideW0 && not insideW1
-            then MV.write mask x objWMask
-            else pure ()
+    let goOw !x
+            | x >= 240 = pure ()
+            | otherwise = do
+                isOw <- MV.unsafeRead objWin x
+                let insideW0 = inW0 && inRange x0L x0R x
+                    insideW1 = inW1 && inRange x1L x1R x
+                when (isOw && not insideW0 && not insideW1) $
+                    MV.unsafeWrite mask x objWMask
+                goOw (x + 1)
+    goOw 0
 
 renderRegularBgLine
     :: Bus -> IOVector Word32 -> IOVector Int -> IOVector Bool
@@ -452,69 +451,42 @@ renderRegularBgLine bus bgColor bgPrio bgPresent winMask y bg = do
         tileY   = sy `shiftR` 3
         inTileY = sy .&. 7
 
-    forM_ [0..239] $ \x -> do
-        m <- MV.read winMask x
-
-        if testBit m bg
-            then do
-                let effX    = if mosEn && bgMosH > 1 then x - (x `mod` bgMosH) else x
-                    sx      = (effX + hofs) .&. wMask
-                    tileX   = sx `shiftR` 3
-                    inTileX = sx .&. 7
-
-                    sbOff = case sizeCode of
-                        1 -> if tileX >= 32 then 0x800 else 0
-                        2 -> if tileY >= 32 then 0x800 else 0
-                        3 ->
-                            (if tileX >= 32 then 0x800 else 0)
-                            + (if tileY >= 32 then 0x1000 else 0)
-                        _ -> 0
-
-                    entryAddr =
-                        (screenBase + sbOff
-                            + (((tileY .&. 31) * 32
-                                + (tileX .&. 31)) * 2))
-                        .&. 0xFFFE
-
-                entry <- readVram16 bus entryAddr
-
-                let tileNum = fromIntegral (entry .&. 0x3FF) :: Int
-                    hFlip   = testBit entry 10
-                    vFlip   = testBit entry 11
-                    palBank = fromIntegral
-                        ((entry `shiftR` 12) .&. 0xF) :: Int
-
-                    px = if hFlip then 7 - inTileX else inTileX
-                    py = if vFlip then 7 - inTileY else inTileY
-
-                colorIdx <- if is8bpp
-                    then do
-                        let addr =
-                                (charBase + tileNum * 64 + py * 8 + px)
-                                .&. 0xFFFF
-                        fromIntegral <$> MV.read (vram bus) addr
-                    else do
-                        let addr =
-                                (charBase + tileNum * 32 + py * 4
-                                    + (px `shiftR` 1))
-                                .&. 0xFFFF
-                        byte <- MV.read (vram bus) addr
-                        let nibble =
-                                if testBit px 0
-                                    then byte `shiftR` 4
-                                    else byte .&. 0xF
-                        pure
-                            (if nibble == 0
-                                then 0
-                                else palBank * 16 + fromIntegral nibble)
-
-                if colorIdx /= 0
-                    then do
+    let goReg !x
+            | x >= 240 = pure ()
+            | otherwise = do
+                m <- MV.unsafeRead winMask x
+                when (testBit m bg) $ do
+                    let effX    = if mosEn && bgMosH > 1 then x - (x `mod` bgMosH) else x
+                        sx      = (effX + hofs) .&. wMask
+                        tileX   = sx `shiftR` 3
+                        inTileX = sx .&. 7
+                        sbOff = case sizeCode of
+                            1 -> if tileX >= 32 then 0x800 else 0
+                            2 -> if tileY >= 32 then 0x800 else 0
+                            3 -> (if tileX >= 32 then 0x800 else 0) + (if tileY >= 32 then 0x1000 else 0)
+                            _ -> 0
+                        entryAddr = (screenBase + sbOff + (((tileY .&. 31) * 32 + (tileX .&. 31)) * 2)) .&. 0xFFFE
+                    entry <- readVram16 bus entryAddr
+                    let tileNum = fromIntegral (entry .&. 0x3FF) :: Int
+                        hFlip   = testBit entry 10
+                        vFlip   = testBit entry 11
+                        palBank = fromIntegral ((entry `shiftR` 12) .&. 0xF) :: Int
+                        px = if hFlip then 7 - inTileX else inTileX
+                        py = if vFlip then 7 - inTileY else inTileY
+                    colorIdx <- if is8bpp
+                        then do
+                            let addr = (charBase + tileNum * 64 + py * 8 + px) .&. 0xFFFF
+                            fromIntegral <$> MV.unsafeRead (vram bus) addr
+                        else do
+                            let addr = (charBase + tileNum * 32 + py * 4 + (px `shiftR` 1)) .&. 0xFFFF
+                            byte <- MV.unsafeRead (vram bus) addr
+                            let nibble = if testBit px 0 then byte `shiftR` 4 else byte .&. 0xF
+                            pure (if nibble == 0 then 0 else palBank * 16 + fromIntegral nibble)
+                    when (colorIdx /= 0) $ do
                         argb <- bgr555ToArgb <$> readPal16 bus colorIdx
-                        pushBgPixel bgColor bgPrio bgPresent
-                            x argb prio bg
-                    else pure ()
-            else pure ()
+                        pushBgPixel bgColor bgPrio bgPresent x argb prio bg
+                goReg (x + 1)
+    goReg 0
 
 renderAffineBgLine
     :: Bus -> IOVector Word32 -> IOVector Int -> IOVector Bool
@@ -548,62 +520,32 @@ renderAffineBgLine bus bgColor bgPrio bgPresent winMask y bg = do
         startX = startX0 - fromIntegral pb * yBack
         startY = startY0 - fromIntegral pd * yBack
 
-    forM_ [0..239] $ \x -> do
-        m <- MV.read winMask x
-
-        if testBit m bg
-            then do
-                let effX = if mosEn && bgMosH > 1 then x - (x `mod` bgMosH) else x
-                    x32  = fromIntegral effX :: Int32
-
-                    tx0 =
-                        fromIntegral
-                            ((startX + fromIntegral pa * x32) `shiftR` 8)
-                            :: Int
-
-                    ty0 =
-                        fromIntegral
-                            ((startY + fromIntegral pc * x32) `shiftR` 8)
-                            :: Int
-
-                    inBounds =
-                        wrapAround
-                        || (tx0 >= 0 && tx0 < dim
-                            && ty0 >= 0 && ty0 < dim)
-
-                if inBounds
-                    then do
+    let goAff !x
+            | x >= 240 = pure ()
+            | otherwise = do
+                m <- MV.unsafeRead winMask x
+                when (testBit m bg) $ do
+                    let effX = if mosEn && bgMosH > 1 then x - (x `mod` bgMosH) else x
+                        x32  = fromIntegral effX :: Int32
+                        tx0 = fromIntegral ((startX + fromIntegral pa * x32) `shiftR` 8) :: Int
+                        ty0 = fromIntegral ((startY + fromIntegral pc * x32) `shiftR` 8) :: Int
+                        inBounds = wrapAround || (tx0 >= 0 && tx0 < dim && ty0 >= 0 && ty0 < dim)
+                    when inBounds $ do
                         let tx      = tx0 .&. (dim - 1)
                             ty      = ty0 .&. (dim - 1)
                             tileX   = tx `shiftR` 3
                             tileY   = ty `shiftR` 3
                             inTileX = tx .&. 7
                             inTileY = ty .&. 7
-
-                            mapAddr =
-                                (screenBase + tileY * tilesDim + tileX)
-                                .&. 0xFFFF
-
-                        tileNum <- fromIntegral <$>
-                            MV.read (vram bus) mapAddr
-
-                        let pixAddr =
-                                (charBase + tileNum * 64
-                                    + inTileY * 8 + inTileX)
-                                .&. 0xFFFF
-
-                        cIdx <- fromIntegral <$>
-                            MV.read (vram bus) pixAddr
-
-                        if cIdx /= 0
-                            then do
-                                argb <- bgr555ToArgb <$>
-                                    readPal16 bus cIdx
-                                pushBgPixel bgColor bgPrio bgPresent
-                                    x argb prio bg
-                            else pure ()
-                    else pure ()
-            else pure ()
+                            mapAddr = (screenBase + tileY * tilesDim + tileX) .&. 0xFFFF
+                        tileNum <- fromIntegral <$> MV.unsafeRead (vram bus) mapAddr
+                        let pixAddr = (charBase + tileNum * 64 + inTileY * 8 + inTileX) .&. 0xFFFF
+                        cIdx <- fromIntegral <$> MV.unsafeRead (vram bus) pixAddr
+                        when (cIdx /= 0) $ do
+                            argb <- bgr555ToArgb <$> readPal16 bus cIdx
+                            pushBgPixel bgColor bgPrio bgPresent x argb prio bg
+                goAff (x + 1)
+    goAff 0
 
     modifyIORef' refXVar (+ fromIntegral pb)
     modifyIORef' refYVar (+ fromIntegral pd)
@@ -618,86 +560,47 @@ renderObjLine bus objColor objPrio objSemi objWin dispcnt y = do
         objMosH = fromIntegral ((mos `shiftR` 8) .&. 0xF) + 1 :: Int
         objMosV = fromIntegral ((mos `shiftR` 12) .&. 0xF) + 1 :: Int
 
-    forM_ [127, 126 .. 0] $ \idx -> do
-        let base = idx * 8
-
-        attr0 <- readOam16 bus base
-
-        let objMode = (attr0 `shiftR` 8) .&. 0x3
-
-        if objMode == 2
-            then pure ()
-            else do
-                attr1 <- readOam16 bus (base + 2)
-                attr2 <- readOam16 bus (base + 4)
-
-                let rawY = fromIntegral (attr0 .&. 0xFF) :: Int
-                    objY = if rawY >= 160 then rawY - 256 else rawY
-                    shape = (attr0 `shiftR` 14) .&. 0x3
-                    size  = (attr1 `shiftR` 14) .&. 0x3
-
-                    (w, h) = objDimensions shape size
-
-                    isAffine = testBit objMode 0
-                    isDouble = objMode == 3
-
-                    boxW = if isDouble then w * 2 else w
-                    boxH = if isDouble then h * 2 else h
-
-                if y >= objY && y < objY + boxH
-                    then do
+        goObj !idx
+            | idx < 0 = pure ()
+            | otherwise = do
+                let base = idx * 8
+                attr0 <- readOam16 bus base
+                let objMode = (attr0 `shiftR` 8) .&. 0x3
+                when (objMode /= 2) $ do
+                    attr1 <- readOam16 bus (base + 2)
+                    attr2 <- readOam16 bus (base + 4)
+                    let rawY = fromIntegral (attr0 .&. 0xFF) :: Int
+                        objY = if rawY >= 160 then rawY - 256 else rawY
+                        shape = (attr0 `shiftR` 14) .&. 0x3
+                        size  = (attr1 `shiftR` 14) .&. 0x3
+                        (w, h) = objDimensions shape size
+                        isAffine = testBit objMode 0
+                        isDouble = objMode == 3
+                        boxW = if isDouble then w * 2 else w
+                        boxH = if isDouble then h * 2 else h
+                    when (y >= objY && y < objY + boxH) $ do
                         let rawX = fromIntegral (attr1 .&. 0x1FF) :: Int
                             objX = if rawX >= 240 then rawX - 512 else rawX
-
                             gfxMode = (attr0 `shiftR` 10) .&. 0x3
                             is8bpp  = testBit attr0 13
-
-                            baseTile =
-                                let n = fromIntegral (attr2 .&. 0x3FF)
-                                in if is8bpp then n .&. complement 1 else n
-
-                            prio = fromIntegral
-                                ((attr2 `shiftR` 10) .&. 0x3) :: Int
-
-                            palBank = fromIntegral
-                                ((attr2 `shiftR` 12) .&. 0xF) :: Int
-
+                            baseTile = let n = fromIntegral (attr2 .&. 0x3FF) in if is8bpp then n .&. complement 1 else n
+                            prio = fromIntegral ((attr2 `shiftR` 10) .&. 0x3) :: Int
+                            palBank = fromIntegral ((attr2 `shiftR` 12) .&. 0xF) :: Int
                             tilesPerRow = w `shiftR` 3
-
                         (pa, pb, pc, pd) <-
                             if isAffine
                                 then do
-                                    let matIdx = fromIntegral
-                                            ((attr1 `shiftR` 9) .&. 0x1F)
-                                            :: Int
+                                    let matIdx = fromIntegral ((attr1 `shiftR` 9) .&. 0x1F) :: Int
                                         mBase = matIdx * 32
-
-                                    a <- fromIntegral <$>
-                                        readOam16 bus (mBase + 6) :: IO Int16
-                                    b <- fromIntegral <$>
-                                        readOam16 bus (mBase + 14) :: IO Int16
-                                    c <- fromIntegral <$>
-                                        readOam16 bus (mBase + 22) :: IO Int16
-                                    d <- fromIntegral <$>
-                                        readOam16 bus (mBase + 30) :: IO Int16
-
-                                    pure
-                                        ( fromIntegral a :: Int
-                                        , fromIntegral b :: Int
-                                        , fromIntegral c :: Int
-                                        , fromIntegral d :: Int
-                                        )
+                                    a <- fromIntegral <$> readOam16 bus (mBase + 6) :: IO Int16
+                                    b <- fromIntegral <$> readOam16 bus (mBase + 14) :: IO Int16
+                                    c <- fromIntegral <$> readOam16 bus (mBase + 22) :: IO Int16
+                                    d <- fromIntegral <$> readOam16 bus (mBase + 30) :: IO Int16
+                                    pure (fromIntegral a :: Int, fromIntegral b :: Int, fromIntegral c :: Int, fromIntegral d :: Int)
                                 else do
                                     let hFlip = testBit attr1 12
                                         vFlip = testBit attr1 13
-
-                                    pure
-                                        ( if hFlip then -256 else 256
-                                        , 0
-                                        , 0
-                                        , if vFlip then -256 else 256
-                                        )
-
+                                    pure (if hFlip then -256 else 256, 0, 0, if vFlip then -256 else 256)
                         let objMosEn = testBit attr0 12
                             effObjY  = if objMosEn && objMosV > 1 then max objY (y - (y `mod` objMosV)) else y
                             halfBoxW = boxW `shiftR` 1
@@ -705,100 +608,51 @@ renderObjLine bus objColor objPrio objSemi objWin dispcnt y = do
                             halfW    = w `shiftR` 1
                             halfH    = h `shiftR` 1
                             relY     = (effObjY - objY) - halfBoxH
-
-                        forM_ [0 .. boxW - 1] $ \dx -> do
-                            let screenX = objX + dx
-
-                            if screenX >= 0 && screenX < 240
-                                then do
-                                    let effScreenX = if objMosEn && objMosH > 1 then screenX - (screenX `mod` objMosH) else screenX
-                                        effDx      = max 0 (effScreenX - objX)
-                                        relX       = effDx - halfBoxW
-
-                                        texX =
-                                            ((pa * relX + pb * relY) `shiftR` 8)
-                                            + halfW
-                                            - if not isAffine && pa < 0 then 1 else 0
-
-                                        texY =
-                                            ((pc * relX + pd * relY) `shiftR` 8)
-                                            + halfH
-                                            - if not isAffine && pd < 0 then 1 else 0
-
-                                    if texX >= 0 && texX < w
-                                        && texY >= 0 && texY < h
-                                        then do
+                            goDx !dx
+                                | dx >= boxW = pure ()
+                                | otherwise = do
+                                    let screenX = objX + dx
+                                    when (screenX >= 0 && screenX < 240) $ do
+                                        let effScreenX = if objMosEn && objMosH > 1 then screenX - (screenX `mod` objMosH) else screenX
+                                            effDx      = max 0 (effScreenX - objX)
+                                            relX       = effDx - halfBoxW
+                                            texX = ((pa * relX + pb * relY) `shiftR` 8) + halfW - if not isAffine && pa < 0 then 1 else 0
+                                            texY = ((pc * relX + pd * relY) `shiftR` 8) + halfH - if not isAffine && pd < 0 then 1 else 0
+                                        when (texX >= 0 && texX < w && texY >= 0 && texY < h) $ do
                                             let tileCol = texX `shiftR` 3
                                                 tileRow = texY `shiftR` 3
                                                 inTileX = texX .&. 7
                                                 inTileY = texY .&. 7
-
                                                 tileOffset =
                                                     if is1D
-                                                        then (tileRow * tilesPerRow
-                                                            + tileCol)
-                                                            * (if is8bpp then 2 else 1)
-                                                        else tileRow * 32
-                                                            + tileCol
-                                                            * (if is8bpp then 2 else 1)
-
-                                                tileNum =
-                                                    (baseTile + tileOffset) .&. 0x3FF
-
+                                                        then (tileRow * tilesPerRow + tileCol) * (if is8bpp then 2 else 1)
+                                                        else tileRow * 32 + tileCol * (if is8bpp then 2 else 1)
+                                                tileNum = (baseTile + tileOffset) .&. 0x3FF
                                                 charAddr = 0x10000 + tileNum * 32
-
                                             cIdx <- if is8bpp
                                                 then do
-                                                    let a =
-                                                            (charAddr
-                                                                + inTileY * 8
-                                                                + inTileX)
-                                                            .&. 0x17FFF
-
-                                                    b <- fromIntegral <$>
-                                                        MV.read (vram bus) a
-
+                                                    let a = (charAddr + inTileY * 8 + inTileX) .&. 0x17FFF
+                                                    b <- fromIntegral <$> MV.unsafeRead (vram bus) a
                                                     pure (if b == 0 then 0 else 256 + b)
                                                 else do
-                                                    let a =
-                                                            (charAddr
-                                                                + inTileY * 4
-                                                                + (inTileX `shiftR` 1))
-                                                            .&. 0x17FFF
-
-                                                    byte <- MV.read (vram bus) a
-
-                                                    let nib =
-                                                            if testBit inTileX 0
-                                                                then byte `shiftR` 4
-                                                                else byte .&. 0xF
-
-                                                    pure
-                                                        (if nib == 0
-                                                            then 0
-                                                            else 256 + palBank * 16
-                                                                + fromIntegral nib)
-
-                                            if cIdx /= 0
-                                                then
-                                                    if gfxMode == 2
-                                                        then MV.write objWin screenX True
-                                                        else do
-                                                            curP <- MV.read objPrio screenX
-
-                                                            if prio <= curP
-                                                                then do
-                                                                    argb <- bgr555ToArgb <$>
-                                                                        readPal16 bus cIdx
-
-                                                                    MV.write objColor screenX argb
-                                                                    MV.write objPrio screenX prio
-                                                                    MV.write objSemi screenX (gfxMode == 1)
-                                                                else pure ()
-                                                else pure ()
-                                        else pure ()
-                                else pure ()
-                    else pure ()
+                                                    let a = (charAddr + inTileY * 4 + (inTileX `shiftR` 1)) .&. 0x17FFF
+                                                    byte <- MV.unsafeRead (vram bus) a
+                                                    let nib = if testBit inTileX 0 then byte `shiftR` 4 else byte .&. 0xF
+                                                    pure (if nib == 0 then 0 else 256 + palBank * 16 + fromIntegral nib)
+                                            when (cIdx /= 0) $
+                                                if gfxMode == 2
+                                                    then MV.unsafeWrite objWin screenX True
+                                                    else do
+                                                        curP <- MV.unsafeRead objPrio screenX
+                                                        when (prio <= curP) $ do
+                                                            argb <- bgr555ToArgb <$> readPal16 bus cIdx
+                                                            MV.unsafeWrite objColor screenX argb
+                                                            MV.unsafeWrite objPrio screenX prio
+                                                            MV.unsafeWrite objSemi screenX (gfxMode == 1)
+                                    goDx (dx + 1)
+                        goDx 0
+                goObj (idx - 1)
+    goObj 127
 
 objDimensions :: Word16 -> Word16 -> (Int, Int)
 objDimensions shape size = case (shape, size) of

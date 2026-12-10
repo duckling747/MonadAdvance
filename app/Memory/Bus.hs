@@ -63,8 +63,14 @@ data Bus = Bus
     , bg2RefY       :: IORef Int32
     , bg3RefX       :: IORef Int32
     , bg3RefY       :: IORef Int32
-    , fifoA         :: IORef [Int8]
-    , fifoB         :: IORef [Int8]
+    , fifoABuf      :: IOVector Int8
+    , fifoAHead     :: IORef Int
+    , fifoATail     :: IORef Int
+    , fifoACount    :: IORef Int
+    , fifoBBuf      :: IOVector Int8
+    , fifoBHead     :: IORef Int
+    , fifoBTail     :: IORef Int
+    , fifoBCount    :: IORef Int
     , latchA        :: IORef Int8
     , latchB        :: IORef Int8
     , dsHistA       :: IOVector Double
@@ -162,8 +168,14 @@ newBus cart = do
     bg2RefY       <- newIORef 0
     bg3RefX       <- newIORef 0
     bg3RefY       <- newIORef 0
-    fifoA         <- newIORef []
-    fifoB         <- newIORef []
+    fifoABuf      <- MV.replicate 32 0
+    fifoAHead     <- newIORef 0
+    fifoATail     <- newIORef 0
+    fifoACount    <- newIORef 0
+    fifoBBuf      <- MV.replicate 32 0
+    fifoBHead     <- newIORef 0
+    fifoBTail     <- newIORef 0
+    fifoBCount    <- newIORef 0
     latchA        <- newIORef 0
     latchB        <- newIORef 0
     dsHistA       <- MV.replicate 8 0
@@ -523,8 +535,14 @@ write8 bus@Bus{..} addr val = case addr `shiftR` 24 of
                 MV.write waveRam (playBank * 16 + fromIntegral (off - 0x90)) val
         0x83 -> do
             MV.write ioRegs 0x83 (val .&. complement 0x88)
-            when (testBit val 3) $ writeIORef' fifoA []
-            when (testBit val 7) $ writeIORef' fifoB []
+            when (testBit val 3) $ do
+                writeIORef' fifoAHead 0
+                writeIORef' fifoATail 0
+                writeIORef' fifoACount 0
+            when (testBit val 7) $ do
+                writeIORef' fifoBHead 0
+                writeIORef' fifoBTail 0
+                writeIORef' fifoBCount 0
         0x84 ->
             if not (testBit val 7)
                 then do
@@ -540,10 +558,20 @@ write8 bus@Bus{..} addr val = case addr `shiftR` 24 of
                 else do
                     cur <- MV.read ioRegs 0x84
                     MV.write ioRegs 0x84 ((cur .&. 0x0F) .|. 0x80)
-        off | off >= 0xA0 && off <= 0xA3 ->
-            modifyIORef' fifoA (\q -> if length q < 32 then q ++ [fromIntegral val] else q)
-        off | off >= 0xA4 && off <= 0xA7 ->
-            modifyIORef' fifoB (\q -> if length q < 32 then q ++ [fromIntegral val] else q)
+        off | off >= 0xA0 && off <= 0xA3 -> do
+            cnt <- readIORef fifoACount
+            when (cnt < 32) $ do
+                tl <- readIORef fifoATail
+                MV.unsafeWrite fifoABuf tl (fromIntegral val)
+                writeIORef' fifoATail ((tl + 1) .&. 31)
+                writeIORef' fifoACount (cnt + 1)
+        off | off >= 0xA4 && off <= 0xA7 -> do
+            cnt <- readIORef fifoBCount
+            when (cnt < 32) $ do
+                tl <- readIORef fifoBTail
+                MV.unsafeWrite fifoBBuf tl (fromIntegral val)
+                writeIORef' fifoBTail ((tl + 1) .&. 31)
+                writeIORef' fifoBCount (cnt + 1)
         0xBB -> do
             old <- MV.read ioRegs 0xBB
             MV.write ioRegs 0xBB val
@@ -560,8 +588,8 @@ write8 bus@Bus{..} addr val = case addr `shiftR` 24 of
             let isFifo = testBit val 7 && ((val `shiftR` 4) .&. 3) == 3
             when isFifo $ do
                 read32 bus 0x040000BC >>= writeIORef' dma1Src
-                q <- readIORef fifoA
-                when (null q) $ runFifoDma bus 1 0x040000A0
+                cnt <- readIORef fifoACount
+                when (cnt == 0) $ runFifoDma bus 1 0x040000A0
             when (not (testBit old 7) && testBit val 7) $ runDmaIfTriggered bus 1
         0xD3 -> do
             old <- MV.read ioRegs 0xD3
@@ -569,8 +597,8 @@ write8 bus@Bus{..} addr val = case addr `shiftR` 24 of
             let isFifo = testBit val 7 && ((val `shiftR` 4) .&. 3) == 3
             when isFifo $ do
                 read32 bus 0x040000C8 >>= writeIORef' dma2Src
-                q <- readIORef fifoB
-                when (null q) $ runFifoDma bus 2 0x040000A4
+                cnt <- readIORef fifoBCount
+                when (cnt == 0) $ runFifoDma bus 2 0x040000A4
             when (not (testBit old 7) && testBit val 7) $ runDmaIfTriggered bus 2
         0xDF -> do
             old <- MV.read ioRegs 0xDF
@@ -802,22 +830,20 @@ writeEepromBit Bus{..} bitVal = do
 write32 :: Bus -> Word32 -> Word32 -> IO ()
 write32 bus@Bus{..} addr val =
     let aligned = addr .&. complement 3
-
-        samples =
-            [ fromIntegral (val .&. 0xFF)
-            , fromIntegral ((val `shiftR` 8) .&. 0xFF)
-            , fromIntegral ((val `shiftR` 16) .&. 0xFF)
-            , fromIntegral ((val `shiftR` 24) .&. 0xFF)
-            ] :: [Int8]
-
-        pushWord fifo = modifyIORef' fifo $ \q ->
-            if length q + 4 <= 32
-                then q ++ samples
-                else q
+        pushWord buf tailRef cntRef = do
+            cnt <- readIORef cntRef
+            when (cnt + 4 <= 32) $ do
+                tl <- readIORef tailRef
+                MV.unsafeWrite buf tl               (fromIntegral (val .&. 0xFF))
+                MV.unsafeWrite buf ((tl + 1) .&. 31) (fromIntegral ((val `shiftR` 8) .&. 0xFF))
+                MV.unsafeWrite buf ((tl + 2) .&. 31) (fromIntegral ((val `shiftR` 16) .&. 0xFF))
+                MV.unsafeWrite buf ((tl + 3) .&. 31) (fromIntegral ((val `shiftR` 24) .&. 0xFF))
+                writeIORef' tailRef ((tl + 4) .&. 31)
+                writeIORef' cntRef (cnt + 4)
 
     in case aligned of
-        0x040000A0 -> pushWord fifoA
-        0x040000A4 -> pushWord fifoB
+        0x040000A0 -> pushWord fifoABuf fifoATail fifoACount
+        0x040000A4 -> pushWord fifoBBuf fifoBTail fifoBCount
         _ -> do
             write16 bus aligned       (fromIntegral val)
             write16 bus (aligned + 2) (fromIntegral (val `shiftR` 16))
@@ -969,29 +995,33 @@ onTimerAudioOverflow bus@Bus{..} timerIdx = do
             | dst == 0x040000A4 = runFifoDma bus 2 dst
             | otherwise = pure ()
 
-        pushHist _histVec _posRef _fracRef _s = pure ()
-
-        consumeFifo fifo histVec posRef fracRef latch dst = do
-            q <- readIORef fifo
-            case q of
-                s:rest -> do
+        consumeFifo buf headRef cntRef latch dst = do
+            cnt <- readIORef cntRef
+            if cnt > 0
+                then do
+                    hd <- readIORef headRef
+                    s  <- MV.unsafeRead buf hd
                     writeIORef' latch s
-                    pushHist histVec posRef fracRef s
-                    writeIORef' fifo rest
-                    when (length rest <= 16) $
+                    writeIORef' headRef ((hd + 1) .&. 31)
+                    let !cnt' = cnt - 1
+                    writeIORef' cntRef cnt'
+                    when (cnt' <= 16) $
                         refillFifo dst
-                [] -> do
+                else do
                     refillFifo dst
-                    q2 <- readIORef fifo
-                    case q2 of
-                        s:rest -> writeIORef' latch s >> pushHist histVec posRef fracRef s >> writeIORef' fifo rest
-                        []     -> pure ()
+                    cnt2 <- readIORef cntRef
+                    when (cnt2 > 0) $ do
+                        hd <- readIORef headRef
+                        s  <- MV.unsafeRead buf hd
+                        writeIORef' latch s
+                        writeIORef' headRef ((hd + 1) .&. 31)
+                        writeIORef' cntRef (cnt2 - 1)
 
     when (timerA == timerIdx) $
-        consumeFifo fifoA dsHistA dsPosA dsFracA latchA 0x040000A0
+        consumeFifo fifoABuf fifoAHead fifoACount latchA 0x040000A0
 
     when (timerB == timerIdx) $
-        consumeFifo fifoB dsHistB dsPosB dsFracB latchB 0x040000A4
+        consumeFifo fifoBBuf fifoBHead fifoBCount latchB 0x040000A4
 
 
 

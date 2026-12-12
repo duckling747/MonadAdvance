@@ -25,6 +25,7 @@ A full-speed Game Boy Advance (`AGB-001`) emulator written in pure Haskell with 
 | **Start** | `Enter` |
 | **Select** | `Backspace` |
 | **D-Pad** | Arrow Keys |
+| **Toggle LCD Grid** | `G` |
 
 ### Cartridge Sensors (Auto-Detected)
 

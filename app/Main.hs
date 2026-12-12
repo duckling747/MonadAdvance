@@ -9,7 +9,7 @@ import Data.Bits ((.&.), (.|.), clearBit, setBit, shiftL, shiftR)
 import Data.ByteString.Unsafe (unsafePackCStringLen)
 import Foreign.Marshal.Alloc (mallocBytes, free)
 import Control.Monad (when, void)
-import Data.IORef (readIORef, writeIORef)
+import Data.IORef (IORef, newIORef, readIORef, writeIORef)
 import Data.Vector.Storable.Mutable qualified as SMV
 import Data.Vector.Unboxed.Mutable qualified as MV
 import Data.Word (Word8, Word16, Word32)
@@ -67,6 +67,26 @@ runSdlEmulator savPath cart = do
     renderer <- SDL.createRenderer window (-1) SDL.defaultRenderer
         { SDL.rendererType = SDL.AcceleratedRenderer }
     texture <- SDL.createTexture renderer SDL.ARGB8888 SDL.TextureAccessStreaming (SDL.V2 240 160)
+    gridTex <- SDL.createTexture renderer SDL.ARGB8888 SDL.TextureAccessStatic (SDL.V2 720 480)
+    SDL.textureBlendMode gridTex SDL.$= SDL.BlendAlphaBlend
+    gridPtr <- mallocBytes (720 * 480 * 4)
+    let fillGrid !y
+            | y == 480 = pure ()
+            | otherwise =
+                let fillRow !x
+                        | x == 720 = pure ()
+                        | otherwise = do
+                            let !px = if (x `mod` 3 == 2) || (y `mod` 3 == 2)
+                                      then 0x1C000000 :: Word32
+                                      else 0x00000000 :: Word32
+                            pokeElemOff (castPtr gridPtr :: Ptr Word32) (y * 720 + x) px
+                            fillRow (x + 1)
+                in fillRow 0 >> fillGrid (y + 1)
+    fillGrid 0
+    gridBytes <- unsafePackCStringLen (gridPtr, 720 * 480 * 4)
+    SDL.updateTexture gridTex Nothing gridBytes (720 * 4)
+    free gridPtr
+    showGridRef <- newIORef True
 
     bus   <- newBus cart
     loadSaveFile bus savPath
@@ -93,7 +113,7 @@ runSdlEmulator savPath cart = do
 
             events <- SDL.pollEvents
             let quit = any (isQuitEvent . SDL.eventPayload) events
-            updateJoypad bus events
+            updateJoypad bus showGridRef events
 
             let vblankLoop !ln
                     | ln >= 228 = pure ()
@@ -156,6 +176,9 @@ runSdlEmulator savPath cart = do
             SDL.updateTexture texture Nothing fbBytes (240 * 4)
             SDL.clear renderer
             SDL.copy renderer texture Nothing Nothing
+            showGrid <- readIORef showGridRef
+            when showGrid $
+                SDL.copy renderer gridTex Nothing Nothing
             SDL.present renderer
 
             -- Drain audio samples strictly every frame (zero-copy Storable buffer)
@@ -229,6 +252,7 @@ runSdlEmulator savPath cart = do
 
     frameLoop 0
     writeSaveFile bus savPath
+    SDL.destroyTexture gridTex
     SDL.destroyTexture texture
     SDL.destroyRenderer renderer
     SDL.destroyWindow window
@@ -240,8 +264,8 @@ isQuitEvent SDL.QuitEvent = True
 isQuitEvent _             = False
 
 -- | Poll live keyboard state + latch any KeyDown events from this frame so fast taps never drop.
-updateJoypad :: Bus -> [SDL.Event] -> IO ()
-updateJoypad Bus{..} events = do
+updateJoypad :: Bus -> IORef Bool -> [SDL.Event] -> IO ()
+updateJoypad Bus{..} showGridRef events = do
     keyState <- SDL.getKeyboardState
     let pressedScancodes =
             [ SDL.keysymScancode (SDL.keyboardEventKeysym ke)
@@ -265,6 +289,9 @@ updateJoypad Bus{..} events = do
         val = foldr (\(sc, bitIdx) acc -> if isDown sc then clearBit acc bitIdx else setBit acc bitIdx) (0x03FF :: Word16) keys
     MV.write ioRegs 0x130 (fromIntegral val :: Word8)
     MV.write ioRegs 0x131 (fromIntegral (val `div` 256) :: Word8)
+    when (elem SDL.ScancodeG pressedScancodes) $ do
+        curGrid <- readIORef showGridRef
+        writeIORef showGridRef (not curGrid)
 
     case cartSensorType of
         SensorSolar -> do

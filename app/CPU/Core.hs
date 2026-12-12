@@ -49,6 +49,7 @@ import Memory.Bus
     , write16
     , write32
     , readScalarInt, writeScalarInt, readScalarW64, writeScalarW64
+    , memoryAccessCycles
     )
 
 data CpuMode
@@ -362,8 +363,10 @@ stepCPU cpu bus = do
 
             if isThumb
                 then do
+                    pipeOp2 <- MV.unsafeRead ps 6
                     let op16 = fromIntegral opcode :: Word16
-                        op32 = fromIntegral op16 .|. (fromIntegral op16 `shiftL` 16)
+                        p16  = fromIntegral pipeOp2 :: Word16
+                        op32 = fromIntegral p16 .|. (fromIntegral p16 `shiftL` 16)
                     writeIORef (lastOpcode bus) op32
                     instruction <-
                         if region >= 0x08 && region <= 0x0D
@@ -385,7 +388,8 @@ stepCPU cpu bus = do
                             writeScalarInt (busScalars bus) 14 1 >> writeScalarInt (busScalars bus) 15 tot
                         else writeScalarInt (busScalars bus) 14 0 >> writeScalarInt (busScalars bus) 15 0
                 else do
-                    writeIORef (lastOpcode bus) opcode
+                    pipeOp2 <- MV.unsafeRead ps 6
+                    writeIORef (lastOpcode bus) pipeOp2
                     let condition =
                             decodeCondition
                                 (fromIntegral ((opcode `shiftR` 28) .&. 0xF))
@@ -791,6 +795,13 @@ executeLoadStore cpu bus pc thumb load transferWidth baseReg dest
     when (shouldWriteBack && not (load && dest == baseReg)) $
         setReg cpu baseReg indexed
 
+    dataWs <- memoryAccessCycles bus address False
+    let !busPenalty = if transferWidth == Word && ((address `shiftR` 24) == 0x02 || (address `shiftR` 24) >= 0x08)
+                      then dataWs * 2
+                      else dataWs
+    curStall <- readScalarInt (busScalars bus) 11
+    writeScalarInt (busScalars bus) 11 (curStall + max 0 (busPenalty - 1))
+
     unlessLoadPc
     pure True
   where
@@ -822,6 +833,7 @@ executeBlockTransfer cpu bus pc thumb load baseReg regList mode writeBack = do
                 DecrementAfter  -> base - totalSize
                 DecrementBefore -> base - totalSize
 
+        firstReg = countTrailingZeros effMask
         transfer !_ 0 = pure ()
         transfer !address !remMask = do
             let !reg = countTrailingZeros remMask
@@ -834,7 +846,9 @@ executeBlockTransfer cpu bus pc thumb load baseReg regList mode writeBack = do
                                       else value .&. complement 3)
                         else setReg cpu reg value
                 else do
-                    value <- readRegStore cpu pc reg
+                    value <- if reg == baseReg && writeBack && reg /= firstReg
+                             then pure finalBase
+                             else readRegStore cpu pc reg
                     write32 bus address value
             transfer (address + 4) (remMask .&. (remMask - 1))
 
@@ -842,6 +856,14 @@ executeBlockTransfer cpu bus pc thumb load baseReg regList mode writeBack = do
 
     when (writeBack && not (load && testBit effMask baseReg)) $
         setReg cpu baseReg finalBase
+
+    when (count > 0) $ do
+        wsN <- memoryAccessCycles bus startAddress False
+        wsS <- memoryAccessCycles bus startAddress True
+        let !wideMult = if (startAddress `shiftR` 24) == 0x02 || (startAddress `shiftR` 24) >= 0x08 then 2 else 1
+            !extraWs  = max 0 ((wsN * wideMult - 1) + (fromIntegral count - 1) * (wsS * wideMult - 1))
+        curStall <- readScalarInt (busScalars bus) 11
+        writeScalarInt (busScalars bus) 11 (curStall + extraWs)
 
     if load && testBit effMask 15
         then pure ()

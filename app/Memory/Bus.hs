@@ -741,9 +741,14 @@ write8 bus@Bus{..} addr val = case addr `shiftR` 24 of
         MV.unsafeWrite palette off val
         MV.unsafeWrite palette (off + 1) val
     0x06 -> do
-        let off = vramOffset (addr .&. complement 1)
-        MV.unsafeWrite vram off val
-        MV.unsafeWrite vram (off + 1) val
+        dcLo <- MV.unsafeRead ioRegs 0x00
+        let bgMode   = dcLo .&. 0x7
+            objStart = if bgMode >= 3 then 0x14000 else 0x10000
+            off      = vramOffset (addr .&. complement 1)
+        when (off < objStart) $ do
+            flushPpuMidScanline bus
+            MV.unsafeWrite vram off val
+            MV.unsafeWrite vram (off + 1) val
     0x07 -> pure ()
     r | r == 0x0E || r == 0x0F ->
         case cartSaveType of
@@ -786,13 +791,24 @@ write16 bus@Bus{..} addr val =
             MV.unsafeWrite palette off       (fromIntegral val)
             MV.unsafeWrite palette (off + 1) (fromIntegral (val `shiftR` 8))
         0x06 -> do
+            flushPpuMidScanline bus
             let off = vramOffset aligned
             MV.unsafeWrite vram off       (fromIntegral val)
             MV.unsafeWrite vram (off + 1) (fromIntegral (val `shiftR` 8))
         0x07 -> do
-            let off = fromIntegral (aligned .&. 0x3FE)
-            MV.unsafeWrite oam off       (fromIntegral val)
-            MV.unsafeWrite oam (off + 1) (fromIntegral (val `shiftR` 8))
+            dcLo   <- MV.unsafeRead ioRegs 0x00
+            dsLo   <- MV.unsafeRead ioRegs 0x04
+            vcount <- MV.unsafeRead ioRegs 0x06
+            let forcedBlank = testBit dcLo 7
+                hblankFree  = testBit dcLo 5
+                inHblank    = testBit dsLo 1
+                inVblank    = vcount >= 160
+                canWrite    = forcedBlank || hblankFree || inHblank || inVblank
+            when canWrite $ do
+                flushPpuMidScanline bus
+                let off = fromIntegral (aligned .&. 0x3FE)
+                MV.unsafeWrite oam off       (fromIntegral val)
+                MV.unsafeWrite oam (off + 1) (fromIntegral (val `shiftR` 8))
         r | r >= 0x08 && r <= 0x0D
             && (aligned == 0x080000C4 || aligned == 0x080000C6 || aligned == 0x080000C8) ->
                 writeGpio16 bus aligned val
@@ -1509,8 +1525,15 @@ executeDmaTransfer bus ch base ctrl = do
                 | i >= count = pure ()
                 | otherwise = do
                     if is32Bit
-                        then read32 bus sAddr >>= write32 bus dAddr
-                        else read16 bus sAddr >>= write16 bus dAddr
+                        then do
+                            v <- read32 bus sAddr
+                            writeIORef (lastOpcode bus) v
+                            write32 bus dAddr v
+                        else do
+                            v <- read16 bus sAddr
+                            let v32 = fromIntegral v .|. (fromIntegral v `shiftL` 16)
+                            writeIORef (lastOpcode bus) v32
+                            write16 bus dAddr v
                     dmaLoop (i + 1)
                         (fromIntegral (fromIntegral sAddr + sStep :: Int64))
                         (fromIntegral (fromIntegral dAddr + dStep :: Int64))

@@ -84,9 +84,9 @@ runSdlEmulator savPath cart = do
                     | ln >= 160 = pure ()
                     | otherwise = do
                         beginScanline cpu bus rbufs fb (fromIntegral ln)
-                        runLine True 960
+                        runLine True 1006
                         enterHBlank cpu bus rbufs fb (fromIntegral ln)
-                        runLine False 272
+                        runLine False 226
                         activeLoop (ln + 1)
             activeLoop (0 :: Int)
 
@@ -126,9 +126,9 @@ runSdlEmulator savPath cart = do
                                         !pR = fromIntegral ((prev `shiftR` 16) .&. 0xFF) :: Int
                                         !pG = fromIntegral ((prev `shiftR` 8)  .&. 0xFF) :: Int
                                         !pB = fromIntegral (prev .&. 0xFF) :: Int
-                                        !oR = fromIntegral (max 0 (min 255 (cR + ((cR - pR) `shiftR` 3)))) :: Word32
-                                        !oG = fromIntegral (max 0 (min 255 (cG + ((cG - pG) `shiftR` 3)))) :: Word32
-                                        !oB = fromIntegral (max 0 (min 255 (cB + ((cB - pB) `shiftR` 3)))) :: Word32
+                                        !oR = fromIntegral ((cR + pR) `shiftR` 1) :: Word32
+                                        !oG = fromIntegral ((cG + pG) `shiftR` 1) :: Word32
+                                        !oB = fromIntegral ((cB + pB) `shiftR` 1) :: Word32
                                     in 0xFF000000 .|. (oR `shiftL` 16) .|. (oG `shiftL` 8) .|. oB
                         pokeElemOff (castPtr fbBytesPtr :: Ptr Word32) idx outPx
                         preEmphasize (idx + 1)

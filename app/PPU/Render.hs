@@ -18,7 +18,7 @@ import Data.Vector.Unboxed.Mutable (IOVector)
 import Data.Vector.Unboxed.Mutable qualified as MV
 import Data.Word (Word8, Word16, Word32)
 import Memory.Bus (Bus(..))
-import Data.IORef (readIORef, modifyIORef')
+import Data.IORef (readIORef)
 import qualified Data.Vector.Unboxed as UV
 
 
@@ -579,18 +579,44 @@ renderAffineBgLine bus bgColor bgPrio bgPresent winMask y bg = do
                 goAff (x + 1)
     goAff 0
 
-    modifyIORef' refXVar (+ fromIntegral pb)
-    modifyIORef' refYVar (+ fromIntegral pd)
-
 
 renderObjLine
     :: Bus -> IOVector Word32 -> IOVector Int
     -> IOVector Bool -> IOVector Bool -> Word16 -> Int -> IO ()
 renderObjLine bus objColor objPrio objSemi objWin dispcnt y = do
     mos <- readIo16 bus 0x4C
-    let is1D    = testBit dispcnt 6
-        objMosH = fromIntegral ((mos `shiftR` 8) .&. 0xF) + 1 :: Int
-        objMosV = fromIntegral ((mos `shiftR` 12) .&. 0xF) + 1 :: Int
+    let is1D      = testBit dispcnt 6
+        maxCycles = if testBit dispcnt 5 then 954 else 1210 :: Int
+        objMosH   = fromIntegral ((mos `shiftR` 8) .&. 0xF) + 1 :: Int
+        objMosV   = fromIntegral ((mos `shiftR` 12) .&. 0xF) + 1 :: Int
+
+        findCutoff !i !used
+            | i >= 128 = pure 127
+            | otherwise = do
+                let b = i * 8
+                a0 <- readOam16 bus b
+                let om = (a0 `shiftR` 8) .&. 0x3
+                if om == 2
+                    then findCutoff (i + 1) used
+                    else do
+                        a1 <- readOam16 bus (b + 2)
+                        let rY = fromIntegral (a0 .&. 0xFF) :: Int
+                            oY = if rY >= 160 then rY - 256 else rY
+                            sh = (a0 `shiftR` 14) .&. 0x3
+                            sz = (a1 `shiftR` 14) .&. 0x3
+                            (ow, oh) = objDimensions sh sz
+                            aff = testBit om 0
+                            dbl = om == 3
+                            bW  = if dbl then ow * 2 else ow
+                            bH  = if dbl then oh * 2 else oh
+                        if y >= oY && y < oY + bH
+                            then do
+                                let cost  = if aff then 10 + bW * 2 else bW
+                                    used' = used + cost
+                                if used' > maxCycles
+                                    then pure (i - 1)
+                                    else findCutoff (i + 1) used'
+                            else findCutoff (i + 1) used
 
         goObj !idx
             | idx < 0 = pure ()
@@ -684,7 +710,8 @@ renderObjLine bus objColor objPrio objSemi objWin dispcnt y = do
                                     goDx (dx + 1)
                         goDx 0
                 goObj (idx - 1)
-    goObj 127
+    startIdx <- findCutoff 0 0
+    goObj startIdx
 
 objDimensions :: Word16 -> Word16 -> (Int, Int)
 objDimensions shape size = case (shape, size) of

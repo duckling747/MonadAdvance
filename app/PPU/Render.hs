@@ -326,8 +326,8 @@ renderScanlineRange bus RenderBuffers{..} fb y xStart xEnd =
 
                     let hasSecond = topBit /= 5 && secBit <= 5 && testBit bldcnt (8 + secBit)
                         forceSemi = topBit == 4 && topSemi && hasSecond
-                        doAlpha = testBit m 5 && hasSecond
-                                  && (forceSemi || (bldMode == 1 && testBit bldcnt topBit))
+                        doAlpha = hasSecond
+                                  && (forceSemi || (testBit m 5 && bldMode == 1 && testBit bldcnt topBit))
                         blended
                             | doAlpha = applyAlpha eva evb topC secC
 
@@ -391,7 +391,7 @@ computeWindowMask bus dispcnt y mask = do
             w1h <- readIo16 bus 0x42
             w1v <- readIo16 bus 0x46
 
-            let inRange a b v = if a == b || a >= 240 then False else if a < b then v >= a && v < b else v >= a || v < b
+            let inRange a b v = if a == b then False else if a < b then v >= a && v < b else v >= a || v < b
                 y0T = fromIntegral ((w0v `shiftR` 8) .&. 0xFF) :: Int
                 y0B = fromIntegral (w0v .&. 0xFF) :: Int
                 x0L = fromIntegral ((w0h `shiftR` 8) .&. 0xFF) :: Int
@@ -424,7 +424,7 @@ applyObjWindowMask bus dispcnt y mask objWin = do
         win1En = testBit dispcnt 14
 
         inRange a b v
-            | a == b || a >= 240 = False
+            | a == b = False
             | a < b              = v >= a && v < b
             | otherwise          = v >= a || v < b
 

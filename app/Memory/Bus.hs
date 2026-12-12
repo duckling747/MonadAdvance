@@ -518,6 +518,7 @@ write8 bus@Bus{..} addr val = case addr `shiftR` 24 of
                 writeIORef' psgLen1 (64 - fromIntegral (lo .&. 0x3F))
                 MV.unsafeWrite hleLastWav 0 0
                 MV.unsafeWrite hleLastWav 3 0
+                writeScalarDbl busScalars 6 0
         0x69 -> do
             MV.write ioRegs 0x69 val
             when ((val .&. 0xF8) == 0) $ writeIORef' psgEnv2 0
@@ -531,6 +532,7 @@ write8 bus@Bus{..} addr val = case addr `shiftR` 24 of
                     else writeIORef' psgEnv2 (fromIntegral ((hi `shiftR` 4) .&. 0xF))
                 writeIORef' psgLen2 (64 - fromIntegral (lo .&. 0x3F))
                 MV.unsafeWrite hleLastWav 1 0
+                writeScalarDbl busScalars 7 0
         0x70 -> do
             MV.write ioRegs 0x70 val
             when (not (testBit val 7)) $ writeIORef' psgLen3 0
@@ -539,6 +541,7 @@ write8 bus@Bus{..} addr val = case addr `shiftR` 24 of
             when (testBit val 7) $ do
                 lo <- MV.read ioRegs 0x72
                 writeIORef' psgLen3 (256 - fromIntegral lo)
+                writeScalarDbl busScalars 8 0
         0x79 -> do
             MV.write ioRegs 0x79 val
             when ((val .&. 0xF8) == 0) $ writeIORef' psgEnv4 0

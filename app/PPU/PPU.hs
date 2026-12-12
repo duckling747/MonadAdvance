@@ -94,8 +94,8 @@ enterHBlank cpu bus rbufs fb line = do
     dispstatNow <- read16 bus 0x04000004
     write16 bus 0x04000004 (setBit dispstatNow 1)
 
-    when (line < 160) $ do
+    when (line < 160) $
         runHBlankDma bus
-        when (testBit dispstatNow 4) $ raiseIrqFlag bus 1
+    when (testBit dispstatNow 4) $ raiseIrqFlag bus 1
 
     deliverIrqs cpu bus

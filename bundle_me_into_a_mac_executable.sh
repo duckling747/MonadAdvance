@@ -2,7 +2,7 @@
 set -euo pipefail
 shopt -s nullglob
 
-VERSION="1.0.0.2"
+VERSION="1.0.0.3"
 APP="MonadAdvance.app"
 APP_EXEC="MonadAdvance"
 ARCHIVE="MonadAdvance-${VERSION}-macos-$(uname -m).zip"

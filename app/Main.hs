@@ -73,6 +73,7 @@ runSdlEmulator savPath cart = do
     cpu   <- newCPU cart
     fb    <- SMV.replicate (240 * 160) (0xFF000000 :: Word32)
     prevFb <- SMV.replicate (240 * 160) 0
+    prevFb2 <- SMV.replicate (240 * 160) 0
     rbufs <- newRenderBuffers
     fbBytesPtr <- mallocBytes (240 * 160 * 4)
     fbBytes    <- unsafePackCStringLen (fbBytesPtr, 240 * 160 * 4)
@@ -110,29 +111,48 @@ runSdlEmulator savPath cart = do
                     then writeIORef (saveDirty bus) 0 >> writeSaveFile bus savPath
                     else writeIORef (saveDirty bus) (dirty - 1)
 
-            -- Smooth-pursuit retina motion pre-emphasis (temporal edge overshoot on moving pixels)
-            let preEmphasize !idx
+            -- Neuro-perceptual 3-frame contrast-masked Gamma 2.0 temporal filter
+            let countChanged !i !acc
+                    | i >= 38400 = pure acc
+                    | otherwise = do
+                        c <- SMV.unsafeRead fb i
+                        p <- SMV.unsafeRead prevFb i
+                        countChanged (i + 16) (if c /= p then acc + 1 else acc)
+            changedSamples <- countChanged 0 (0 :: Int)
+            let !isPanning = changedSamples > 360
+
+            let perceptualBlend !idx
                     | idx == 38400 = pure ()
                     | otherwise = do
-                        cur  <- SMV.unsafeRead fb idx
-                        prev <- SMV.unsafeRead prevFb idx
+                        cur   <- SMV.unsafeRead fb idx
+                        prev1 <- SMV.unsafeRead prevFb idx
+                        prev2 <- SMV.unsafeRead prevFb2 idx
+                        SMV.unsafeWrite prevFb2 idx prev1
                         SMV.unsafeWrite prevFb idx cur
                         let !outPx
-                                | cur == prev = cur
+                                | cur == prev1 && prev1 == prev2 = cur
                                 | otherwise =
-                                    let !cR = fromIntegral ((cur `shiftR` 16) .&. 0xFF) :: Int
-                                        !cG = fromIntegral ((cur `shiftR` 8)  .&. 0xFF) :: Int
-                                        !cB = fromIntegral (cur .&. 0xFF) :: Int
-                                        !pR = fromIntegral ((prev `shiftR` 16) .&. 0xFF) :: Int
-                                        !pG = fromIntegral ((prev `shiftR` 8)  .&. 0xFF) :: Int
-                                        !pB = fromIntegral (prev .&. 0xFF) :: Int
-                                        !oR = fromIntegral ((cR + pR) `shiftR` 1) :: Word32
-                                        !oG = fromIntegral ((cG + pG) `shiftR` 1) :: Word32
-                                        !oB = fromIntegral ((cB + pB) `shiftR` 1) :: Word32
+                                    let !cR  = fromIntegral ((cur   `shiftR` 16) .&. 0xFF) :: Int
+                                        !cG  = fromIntegral ((cur   `shiftR` 8)  .&. 0xFF) :: Int
+                                        !cB  = fromIntegral (cur   .&. 0xFF) :: Int
+                                        !p1R = fromIntegral ((prev1 `shiftR` 16) .&. 0xFF) :: Int
+                                        !p1G = fromIntegral ((prev1 `shiftR` 8)  .&. 0xFF) :: Int
+                                        !p1B = fromIntegral (prev1 .&. 0xFF) :: Int
+                                        !p2R = fromIntegral ((prev2 `shiftR` 16) .&. 0xFF) :: Int
+                                        !p2G = fromIntegral ((prev2 `shiftR` 8)  .&. 0xFF) :: Int
+                                        !p2B = fromIntegral (prev2 .&. 0xFF) :: Int
+                                        !diff = abs (cR - p1R) + abs (cG - p1G) + abs (cB - p1B)
+                                        (!w0, !w1, !w2)
+                                            | isPanning = (0.875 :: Double, 0.125 :: Double, 0.0 :: Double)
+                                            | diff > 180 = (0.5, 0.5, 0.0)
+                                            | otherwise = (0.375, 0.4375, 0.1875)
+                                        !oR = round (sqrt (fromIntegral (cR * cR) * w0 + fromIntegral (p1R * p1R) * w1 + fromIntegral (p2R * p2R) * w2)) :: Word32
+                                        !oG = round (sqrt (fromIntegral (cG * cG) * w0 + fromIntegral (p1G * p1G) * w1 + fromIntegral (p2G * p2G) * w2)) :: Word32
+                                        !oB = round (sqrt (fromIntegral (cB * cB) * w0 + fromIntegral (p1B * p1B) * w1 + fromIntegral (p2B * p2B) * w2)) :: Word32
                                     in 0xFF000000 .|. (oR `shiftL` 16) .|. (oG `shiftL` 8) .|. oB
                         pokeElemOff (castPtr fbBytesPtr :: Ptr Word32) idx outPx
-                        preEmphasize (idx + 1)
-            preEmphasize 0
+                        perceptualBlend (idx + 1)
+            perceptualBlend 0
             SDL.updateTexture texture Nothing fbBytes (240 * 4)
             SDL.clear renderer
             SDL.copy renderer texture Nothing Nothing

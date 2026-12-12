@@ -8,7 +8,8 @@ import Data.Bits ((.&.), (.|.), clearBit, setBit, shiftR, testBit, Bits (shiftL)
 import Data.Vector.Storable.Mutable qualified as SMV
 import Data.Word (Word16, Word32)
 import Data.Int (Int16, Int32)
-import Memory.Bus (Bus (bg2RefX, bg2RefY, bg3RefX, bg3RefY, dma1Src, ppuFlushHook, renderedDot, scanlineCycle), raiseIrqFlag, read8, read16, runVBlankDma, write16, runHBlankDma, read32)
+import Memory.Bus (writeScalarInt)
+import Memory.Bus (Bus (bg2RefX, bg2RefY, bg3RefX, bg3RefY, dma1Src, ppuFlushHook, renderedDot, busScalars), raiseIrqFlag, read8, read16, runVBlankDma, write16, runHBlankDma, read32)
 import PPU.Render (RenderBuffers, renderScanlineRange)
 import Data.IORef (modifyIORef', readIORef, writeIORef)
 import Control.Monad (when)
@@ -30,7 +31,7 @@ beginScanline cpu bus rbufs fb line = do
 
     if line < 160
         then do
-            writeIORef (scanlineCycle bus) 0
+            writeScalarInt (busScalars bus) 13 0
             writeIORef (renderedDot bus) 0
             writeIORef (ppuFlushHook bus) $ \targetDot -> do
                 prev <- readIORef (renderedDot bus)

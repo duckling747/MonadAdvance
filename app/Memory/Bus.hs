@@ -14,12 +14,14 @@ module Memory.Bus
     , loadSaveFile
     , writeSaveFile
     , memoryAccessCycles
+    , readScalarInt, writeScalarInt, readScalarW64, writeScalarW64
     ) where
 
 import Cartridge (Cartridge(..), SaveType(..), SensorType(..))
 import Control.Exception (SomeException, catch)
 import Data.Bits ((.&.), (.|.), clearBit, complement, setBit, shiftL, shiftR, testBit, Bits (xor))
 import Data.Word (Word8, Word16, Word32, Word64)
+import GHC.Float (castDoubleToWord64, castWord64ToDouble)
 import Data.Int (Int8, Int16, Int32, Int64)
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
 import Data.ByteString qualified as BS
@@ -33,7 +35,7 @@ import Data.Vector.Unboxed qualified as V
 import Data.Vector.Unboxed.Mutable (IOVector)
 import Data.Vector.Storable.Mutable qualified as SMV
 import Data.Vector.Unboxed.Mutable qualified as MV
-import Control.Monad (when, forM)
+import Control.Monad (when)
 
 
 data Bus = Bus
@@ -140,7 +142,32 @@ data Bus = Bus
     , gyroShift       :: IORef Word16
     , tiltX           :: IORef Word16
     , tiltY           :: IORef Word16
+    , busScalars      :: MV.IOVector Word64
     }
+
+{-# INLINE readScalarW64 #-}
+readScalarW64 :: MV.IOVector Word64 -> Int -> IO Word64
+readScalarW64 = MV.unsafeRead
+
+{-# INLINE writeScalarW64 #-}
+writeScalarW64 :: MV.IOVector Word64 -> Int -> Word64 -> IO ()
+writeScalarW64 = MV.unsafeWrite
+
+{-# INLINE readScalarInt #-}
+readScalarInt :: MV.IOVector Word64 -> Int -> IO Int
+readScalarInt v i = fromIntegral <$> MV.unsafeRead v i
+
+{-# INLINE writeScalarInt #-}
+writeScalarInt :: MV.IOVector Word64 -> Int -> Int -> IO ()
+writeScalarInt v i x = MV.unsafeWrite v i (fromIntegral x)
+
+{-# INLINE readScalarDbl #-}
+readScalarDbl :: MV.IOVector Word64 -> Int -> IO Double
+readScalarDbl v i = castWord64ToDouble <$> MV.unsafeRead v i
+
+{-# INLINE writeScalarDbl #-}
+writeScalarDbl :: MV.IOVector Word64 -> Int -> Double -> IO ()
+writeScalarDbl v i x = MV.unsafeWrite v i (castDoubleToWord64 x)
 
 newBus :: Cartridge -> IO Bus
 newBus cart = do
@@ -260,6 +287,8 @@ newBus cart = do
     gyroShift    <- newIORef 0x06C0
     tiltX        <- newIORef 0x03A0
     tiltY        <- newIORef 0x03A0
+    busScalars   <- MV.replicate 32 0
+    MV.unsafeWrite busScalars 10 0x7FFF
     let rom = romData cart
         cartSaveType = saveType cart
         cartSensorType = sensorType cart
@@ -339,8 +368,8 @@ read8 Bus{..} addr = case addr `shiftR` 24 of
                 op <- readIORef lastOpcode
                 let shiftAmt = fromIntegral (addr .&. 3) * 8
                 pure (fromIntegral ((op `shiftR` shiftAmt) .&. 0xFF))
-    0x02 -> MV.read ewram   (fromIntegral (addr .&. 0x3FFFF))
-    0x03 -> MV.read iwram   (fromIntegral (addr .&. 0x7FFF))
+    0x02 -> MV.unsafeRead ewram   (fromIntegral (addr .&. 0x3FFFF))
+    0x03 -> MV.unsafeRead iwram   (fromIntegral (addr .&. 0x7FFF))
     0x04 -> let off = addr .&. 0xFFFFFF
             in if off >= 0x90 && off <= 0x9F
                 then do
@@ -351,9 +380,9 @@ read8 Bus{..} addr = case addr `shiftR` 24 of
                 else if off < 0x400
                     then MV.read ioRegs (fromIntegral off)
                     else pure 0
-    0x05 -> MV.read palette (fromIntegral (addr .&. 0x3FF))
-    0x06 -> MV.read vram    (vramOffset addr)
-    0x07 -> MV.read oam     (fromIntegral (addr .&. 0x3FF))
+    0x05 -> MV.unsafeRead palette (fromIntegral (addr .&. 0x3FF))
+    0x06 -> MV.unsafeRead vram    (vramOffset addr)
+    0x07 -> MV.unsafeRead oam     (fromIntegral (addr .&. 0x3FF))
     r | r >= 0x08 && r <= 0x0D ->
         if cartSaveType == SaveEEPROM && (addr .&. 0x01FFFF00) == 0x01FFFF00
             then do
@@ -472,8 +501,8 @@ read32 bus@Bus{..} addr =
 
 write8 :: Bus -> Word32 -> Word8 -> IO ()
 write8 bus@Bus{..} addr val = case addr `shiftR` 24 of
-    0x02 -> MV.write ewram (fromIntegral (addr .&. 0x3FFFF)) val
-    0x03 -> MV.write iwram (fromIntegral (addr .&. 0x7FFF)) val
+    0x02 -> MV.unsafeWrite ewram (fromIntegral (addr .&. 0x3FFFF)) val
+    0x03 -> MV.unsafeWrite iwram (fromIntegral (addr .&. 0x7FFF)) val
     0x04 -> case addr .&. 0xFFFFFF of
         0x63 -> do
             MV.write ioRegs 0x63 val
@@ -487,8 +516,8 @@ write8 bus@Bus{..} addr val = case addr `shiftR` 24 of
                     then writeIORef' psgEnv1 0
                     else writeIORef' psgEnv1 (fromIntegral ((hi `shiftR` 4) .&. 0xF))
                 writeIORef' psgLen1 (64 - fromIntegral (lo .&. 0x3F))
-                MV.write hleLastWav 0 0
-                MV.write hleLastWav 3 0
+                MV.unsafeWrite hleLastWav 0 0
+                MV.unsafeWrite hleLastWav 3 0
         0x69 -> do
             MV.write ioRegs 0x69 val
             when ((val .&. 0xF8) == 0) $ writeIORef' psgEnv2 0
@@ -501,7 +530,7 @@ write8 bus@Bus{..} addr val = case addr `shiftR` 24 of
                     then writeIORef' psgEnv2 0
                     else writeIORef' psgEnv2 (fromIntegral ((hi `shiftR` 4) .&. 0xF))
                 writeIORef' psgLen2 (64 - fromIntegral (lo .&. 0x3F))
-                MV.write hleLastWav 1 0
+                MV.unsafeWrite hleLastWav 1 0
         0x70 -> do
             MV.write ioRegs 0x70 val
             when (not (testBit val 7)) $ writeIORef' psgLen3 0
@@ -522,8 +551,8 @@ write8 bus@Bus{..} addr val = case addr `shiftR` 24 of
                     then writeIORef' psgEnv4 0
                     else writeIORef' psgEnv4 (fromIntegral ((hi `shiftR` 4) .&. 0xF))
                 writeIORef' psgLen4 (64 - fromIntegral (lo .&. 0x3F))
-                MV.write hleLastWav 2 0
-                writeIORef' psgLfsr 0x7FFF
+                MV.unsafeWrite hleLastWav 2 0
+                writeScalarW64 busScalars 10 0x7FFF
                 writeIORef' psgPhase4 0
         off | off >= 0x90 && off <= 0x9F -> do
             s3L <- MV.read ioRegs 0x70
@@ -610,23 +639,23 @@ write8 bus@Bus{..} addr val = case addr `shiftR` 24 of
                 reg = (off - 0x100) `mod` 4
             case reg of
                 0 -> do
-                    old <- MV.read timersReload t
-                    MV.write timersReload t ((old .&. 0xFF00) .|. fromIntegral val)
+                    old <- MV.unsafeRead timersReload t
+                    MV.unsafeWrite timersReload t ((old .&. 0xFF00) .|. fromIntegral val)
                 1 -> do
-                    old <- MV.read timersReload t
+                    old <- MV.unsafeRead timersReload t
                     let newReload = (old .&. 0x00FF) .|. (fromIntegral val `shiftL` 8)
-                    MV.write timersReload t newReload
+                    MV.unsafeWrite timersReload t newReload
                 2 -> MV.write ioRegs (fromIntegral off) val
                 _ -> do
                     oldHigh <- MV.read ioRegs (fromIntegral off)
                     MV.write ioRegs (fromIntegral off) val
                     if not (testBit oldHigh 7) && testBit val 7
                         then do
-                            reload <- MV.read timersReload t
+                            reload <- MV.unsafeRead timersReload t
                             let baseOff = 0x100 + t * 4
                             MV.write ioRegs baseOff       (fromIntegral reload)
                             MV.write ioRegs (baseOff + 1) (fromIntegral (reload `shiftR` 8))
-                            MV.write timersSub t 0
+                            MV.unsafeWrite timersSub t 0
                         else pure ()
 
         0x129 -> do
@@ -706,12 +735,12 @@ write8 bus@Bus{..} addr val = case addr `shiftR` 24 of
     0x05 -> do
         flushPpuMidScanline bus
         let off = fromIntegral (addr .&. 0x3FE)
-        MV.write palette off val
-        MV.write palette (off + 1) val
+        MV.unsafeWrite palette off val
+        MV.unsafeWrite palette (off + 1) val
     0x06 -> do
         let off = vramOffset (addr .&. complement 1)
-        MV.write vram off val
-        MV.write vram (off + 1) val
+        MV.unsafeWrite vram off val
+        MV.unsafeWrite vram (off + 1) val
     0x07 -> pure ()
     r | r == 0x0E || r == 0x0F ->
         case cartSaveType of
@@ -751,16 +780,16 @@ write16 bus@Bus{..} addr val =
         0x05 -> do
             flushPpuMidScanline bus
             let off = fromIntegral (aligned .&. 0x3FE)
-            MV.write palette off       (fromIntegral val)
-            MV.write palette (off + 1) (fromIntegral (val `shiftR` 8))
+            MV.unsafeWrite palette off       (fromIntegral val)
+            MV.unsafeWrite palette (off + 1) (fromIntegral (val `shiftR` 8))
         0x06 -> do
             let off = vramOffset aligned
-            MV.write vram off       (fromIntegral val)
-            MV.write vram (off + 1) (fromIntegral (val `shiftR` 8))
+            MV.unsafeWrite vram off       (fromIntegral val)
+            MV.unsafeWrite vram (off + 1) (fromIntegral (val `shiftR` 8))
         0x07 -> do
             let off = fromIntegral (aligned .&. 0x3FE)
-            MV.write oam off       (fromIntegral val)
-            MV.write oam (off + 1) (fromIntegral (val `shiftR` 8))
+            MV.unsafeWrite oam off       (fromIntegral val)
+            MV.unsafeWrite oam (off + 1) (fromIntegral (val `shiftR` 8))
         r | r >= 0x08 && r <= 0x0D
             && (aligned == 0x080000C4 || aligned == 0x080000C6 || aligned == 0x080000C8) ->
                 writeGpio16 bus aligned val
@@ -875,7 +904,7 @@ stepTimers bus@Bus{..} totalCycles = sliceLoop totalCycles False
             then pure maxBound
             else do
                 cur <- fromIntegral <$> read16 bus base :: IO Word64
-                sub <- fromIntegral <$> MV.read timersSub t :: IO Word64
+                sub <- fromIntegral <$> MV.unsafeRead timersSub t :: IO Word64
 
                 let period = case ctrl .&. 0x3 of
                         0 -> 1
@@ -929,16 +958,16 @@ stepTimersSlice bus@Bus{..} cycles = go 0 0 False
                                 1 -> 64
                                 2 -> 256
                                 _ -> 1024
-                        sub <- MV.read timersSub t
+                        sub <- MV.unsafeRead timersSub t
                         let total = sub + cycles
-                        MV.write timersSub t (total `mod` period)
+                        MV.unsafeWrite timersSub t (total `mod` period)
                         pure (total `div` period)
 
                 if ticks == 0
                     then go (t + 1) 0 anyIrq
                     else do
                         cur    <- fromIntegral <$> read16 bus base :: IO Word32
-                        reload <- fromIntegral <$> MV.read timersReload t :: IO Word32
+                        reload <- fromIntegral <$> MV.unsafeRead timersReload t :: IO Word32
 
                         let nextVal = cur + ticks
                             overflowCount =
@@ -1057,9 +1086,14 @@ runFifoDma bus@Bus{..} ch expectedDst
             if not validSrc
                 then writeIORef' latchB 0
                 else do
-                vals <- forM [0 .. 3 :: Word32] $ \i ->
-                    read32 bus (src + i * 4)
-                mapM_ (write32 bus fifoDst) vals
+                v0 <- read32 bus src
+                v1 <- read32 bus (src + 4)
+                v2 <- read32 bus (src + 8)
+                v3 <- read32 bus (src + 12)
+                write32 bus fifoDst v0
+                write32 bus fifoDst v1
+                write32 bus fifoDst v2
+                write32 bus fifoDst v3
                 let srcAdj = (ctrl `shiftR` 7) .&. 3
                     nextSrc = case srcAdj of
                         1 -> src - 16
@@ -1104,10 +1138,10 @@ stepPsgEnvelopes bus@Bus{..} cycles = do
             swShift  = fromIntegral (s1CntL .&. 0x7) :: Int
             curFreq  = fromIntegral (s1CntX .&. 0x7FF) :: Int32
         when (swPeriod > 0 && swShift > 0 && curFreq > 0) $ do
-            swCnt <- MV.read hleLastWav 3
+            swCnt <- MV.unsafeRead hleLastWav 3
             if swCnt + 1 >= fromIntegral swPeriod
                 then do
-                    MV.write hleLastWav 3 0
+                    MV.unsafeWrite hleLastWav 3 0
                     let delta   = curFreq `shiftR` swShift
                         newFreq = if swNeg then curFreq - delta else curFreq + delta
                     if newFreq > 2047
@@ -1116,7 +1150,7 @@ stepPsgEnvelopes bus@Bus{..} cycles = do
                             let nextX = (s1CntX .&. complement 0x7FF) .|. (fromIntegral newFreq .&. 0x7FF)
                             write8Raw bus 0x04000064 (fromIntegral nextX)
                             write8Raw bus 0x04000065 (fromIntegral (nextX `shiftR` 8))
-                else MV.write hleLastWav 3 (swCnt + 1)
+                else MV.unsafeWrite hleLastWav 3 (swCnt + 1)
 
     sub <- readIORef psgEnvSub
     let total = sub + cycles
@@ -1225,18 +1259,18 @@ stepAudioMixer bus@Bus{..} cycles = do
                 let genOneSample :: Int -> Word32 -> IO Int
                     genOneSample !idx 0 = pure idx
                     genOneSample !idx n = do
-                        p1 <- readIORef psgPhase1
+                        p1 <- readScalarDbl busScalars 6
                         let (!p1w, !c1) = evalSquare8x p1 freq1 duty1 vol1
-                        writeIORef' psgPhase1 p1w
+                        writeScalarDbl busScalars 6 p1w
 
-                        p2 <- readIORef psgPhase2
+                        p2 <- readScalarDbl busScalars 7
                         let (!p2w, !c2) = evalSquare8x p2 freq2 duty2 vol2
-                        writeIORef' psgPhase2 p2w
+                        writeScalarDbl busScalars 7 p2w
 
-                        p3 <- readIORef psgPhase3
+                        p3 <- readScalarDbl busScalars 8
                         let !p3' = p3 + freq3 / sampleRate
                             !p3w = p3' - fromIntegral (floor p3' :: Int)
-                        writeIORef' psgPhase3 p3w
+                        writeScalarDbl busScalars 8 p3w
 
                         c3 <- if ch3On && vol3Code /= 0 && freq3 > 0 && freq3 < 21000.0
                             then do
@@ -1260,11 +1294,11 @@ stepAudioMixer bus@Bus{..} cycles = do
                                         3 -> 0.25
                                         4 -> 0.75
                                         _ -> 0.0
-                                prevC3 <- MV.read dsHistA 1
+                                prevC3 <- MV.unsafeRead dsHistA 1
                                 let !smoothC3 = prevC3 + 0.55 * ((centered * volScale) - prevC3)
-                                MV.write dsHistA 1 smoothC3
+                                MV.unsafeWrite dsHistA 1 smoothC3
                                 pure smoothC3
-                            else MV.write dsHistA 1 0 >> pure 0
+                            else MV.unsafeWrite dsHistA 1 0 >> pure 0
 
                         let noiseStep x =
                                 let xorBit = (x `xor` (x `shiftR` 1)) .&. 1
@@ -1273,16 +1307,16 @@ stepAudioMixer bus@Bus{..} cycles = do
                                     then (shifted .&. complement (1 `shiftL` 6)) .|. (xorBit `shiftL` 6)
                                     else shifted
 
-                        p4 <- readIORef psgPhase4
+                        p4 <- readScalarDbl busScalars 9
                         let !p4' = p4 + freq4 / sampleRate
                             !noiseSteps = if vol4 > 0 then (floor p4' :: Int) else 0
                             !p4w = p4' - fromIntegral noiseSteps
                             stepLfsr 0 !x = x
                             stepLfsr k !x = stepLfsr (k - 1) (noiseStep x)
-                        lfsr <- readIORef psgLfsr
+                        lfsr <- fromIntegral <$> readScalarW64 busScalars 10 :: IO Word16
                         let !lfsr' = stepLfsr noiseSteps lfsr
-                        writeIORef' psgPhase4 p4w
-                        when (noiseSteps > 0) $ writeIORef' psgLfsr lfsr'
+                        writeScalarDbl busScalars 9 p4w
+                        when (noiseSteps > 0) $ writeScalarW64 busScalars 10 (fromIntegral lfsr')
 
                         let !c4 = if vol4 > 0
                                   then (if not (testBit lfsr' 0) then 1.0 else -1.0) * (vol4 / 15.0)
@@ -1290,20 +1324,20 @@ stepAudioMixer bus@Bus{..} cycles = do
 
                         rawA <- readIORef latchA
                         rawB <- readIORef latchB
-                        s1A  <- MV.read dsHistA 4
-                        s2A  <- MV.read dsHistA 5
-                        s1B  <- MV.read dsHistB 4
-                        s2B  <- MV.read dsHistB 5
+                        s1A  <- MV.unsafeRead dsHistA 4
+                        s2A  <- MV.unsafeRead dsHistA 5
+                        s1B  <- MV.unsafeRead dsHistB 4
+                        s2B  <- MV.unsafeRead dsHistB 5
                         let !inA = fromIntegral rawA / 128.0 :: Double
                             !inB = fromIntegral rawB / 128.0 :: Double
                             !f1A = s1A + 0.52 * (inA - s1A)
                             !la  = s2A + 0.52 * (f1A - s2A)
                             !f1B = s1B + 0.52 * (inB - s1B)
                             !lb  = s2B + 0.52 * (f1B - s2B)
-                        MV.write dsHistA 4 f1A
-                        MV.write dsHistA 5 la
-                        MV.write dsHistB 4 f1B
-                        MV.write dsHistB 5 lb
+                        MV.unsafeWrite dsHistA 4 f1A
+                        MV.unsafeWrite dsHistA 5 la
+                        MV.unsafeWrite dsHistB 4 f1B
+                        MV.unsafeWrite dsHistB 5 lb
 
                         let psgL = masterL * psgGain *
                                 ( (if testBit sndCntL 4 then c1 else 0)
@@ -1326,16 +1360,16 @@ stepAudioMixer bus@Bus{..} cycles = do
                             dryL = psgL + dsL + (if testBit sndCntH 13 then pcmB else 0)
                             dryR = psgR + dsR + (if testBit sndCntH 12 then pcmB else 0)
 
-                        prevInL <- readIORef dcPrevInL
-                        prevInR <- readIORef dcPrevInR
-                        dcOutL  <- readIORef bassStateL
-                        dcOutR  <- readIORef bassStateR
-                        lp1L    <- readIORef lpFilterL
-                        xfIdx   <- readIORef xfeedIdx
-                        envFastL <- MV.read dsHistA 2
-                        envSlowL <- MV.read dsHistA 3
-                        envFastR <- MV.read dsHistB 2
-                        envSlowR <- MV.read dsHistB 3
+                        prevInL <- readScalarDbl busScalars 0
+                        prevInR <- readScalarDbl busScalars 1
+                        dcOutL  <- readScalarDbl busScalars 2
+                        dcOutR  <- readScalarDbl busScalars 3
+                        lp1L    <- readScalarDbl busScalars 4
+                        xfIdx   <- readScalarInt busScalars 5
+                        envFastL <- MV.unsafeRead dsHistA 2
+                        envSlowL <- MV.unsafeRead dsHistA 3
+                        envFastR <- MV.unsafeRead dsHistB 2
+                        envSlowR <- MV.unsafeRead dsHistB 3
 
                         let !noDcL    = dryL - prevInL + 0.999 * dcOutL
                             !noDcR    = dryR - prevInR + 0.999 * dcOutR
@@ -1344,10 +1378,10 @@ stepAudioMixer bus@Bus{..} cycles = do
                             !highR    = noDcR - bassMono
                             !haasIdx  = (xfIdx - 26) .&. 31
 
-                        !haasDelL <- MV.read xfeedBufL haasIdx
-                        !haasDelR <- MV.read xfeedBufR haasIdx
-                        MV.write xfeedBufL xfIdx highL
-                        MV.write xfeedBufR xfIdx highR
+                        !haasDelL <- MV.unsafeRead xfeedBufL haasIdx
+                        !haasDelR <- MV.unsafeRead xfeedBufR haasIdx
+                        MV.unsafeWrite xfeedBufL xfIdx highL
+                        MV.unsafeWrite xfeedBufR xfIdx highR
 
                         let !fusedL    = bassMono + highL + 0.24 * haasDelR
                             !fusedR    = bassMono + highR + 0.24 * haasDelL
@@ -1368,16 +1402,16 @@ stepAudioMixer bus@Bus{..} cycles = do
                             !outL     = softClip shapedL
                             !outR     = softClip shapedR
 
-                        writeIORef' dcPrevInL dryL
-                        writeIORef' dcPrevInR dryR
-                        writeIORef' bassStateL noDcL
-                        writeIORef' bassStateR noDcR
-                        writeIORef' lpFilterL bassMono
-                        writeIORef' xfeedIdx ((xfIdx + 1) .&. 31)
-                        MV.write dsHistA 2 fastL'
-                        MV.write dsHistA 3 slowL'
-                        MV.write dsHistB 2 fastR'
-                        MV.write dsHistB 3 slowR'
+                        writeScalarDbl busScalars 0 dryL
+                        writeScalarDbl busScalars 1 dryR
+                        writeScalarDbl busScalars 2 noDcL
+                        writeScalarDbl busScalars 3 noDcR
+                        writeScalarDbl busScalars 4 bassMono
+                        writeScalarInt busScalars 5 ((xfIdx + 1) .&. 31)
+                        MV.unsafeWrite dsHistA 2 fastL'
+                        MV.unsafeWrite dsHistA 3 slowL'
+                        MV.unsafeWrite dsHistB 2 fastR'
+                        MV.unsafeWrite dsHistB 3 slowR'
 
                         let !sL       = round (outL * 31000.0) :: Int16
                             !sR       = round (outR * 31000.0) :: Int16
@@ -1468,21 +1502,16 @@ executeDmaTransfer bus ch base ctrl = do
             dStep = stepFor dstAdj
             sStep = stepFor srcAdj
 
-            sourceAddress i =
-                fromIntegral
-                    (fromIntegral src + i * sStep :: Int64)
-
-            destinationAddress i =
-                fromIntegral
-                    (fromIntegral dst + i * dStep :: Int64)
-
-        forM_ [0 .. count - 1] $ \i -> do
-            let sAddr = sourceAddress (fromIntegral i)
-                dAddr = destinationAddress (fromIntegral i)
-
-            if is32Bit
-                then read32 bus sAddr >>= write32 bus dAddr
-                else read16 bus sAddr >>= write16 bus dAddr
+        let dmaLoop !i !sAddr !dAddr
+                | i >= count = pure ()
+                | otherwise = do
+                    if is32Bit
+                        then read32 bus sAddr >>= write32 bus dAddr
+                        else read16 bus sAddr >>= write16 bus dAddr
+                    dmaLoop (i + 1)
+                        (fromIntegral (fromIntegral sAddr + sStep :: Int64))
+                        (fromIntegral (fromIntegral dAddr + dStep :: Int64))
+        dmaLoop 0 src dst
 
         let !nextSrc = fromIntegral (fromIntegral src + fromIntegral count * sStep :: Int64) :: Word32
             !nextDst = fromIntegral (fromIntegral dst + fromIntegral count * dStep :: Int64) :: Word32
@@ -1507,7 +1536,7 @@ executeDmaTransfer bus ch base ctrl = do
         dWs <- if dReg >= 0x08 && dReg <= 0x0F then MV.unsafeRead (waitStates bus) ((dReg .&. 7) + 8) else pure (regWait dReg)
         let !busWidthMult = if is32Bit && (sReg >= 0x08 || dReg >= 0x08) then 2 else 1
             !stallCycles  = 2 + fromIntegral count * (1 + busWidthMult * (sWs + dWs) `div` 2)
-        modifyIORef' (dmaStallCycles bus) (+ stallCycles)
+        do { curS <- readScalarInt (busScalars bus) 11; writeScalarInt (busScalars bus) 11 (curS + stallCycles) }
 
         when (not (testBit ctrl 9)) $
             write8Raw bus (base + 11)
@@ -1716,7 +1745,7 @@ flushPpuMidScanline :: Bus -> IO ()
 flushPpuMidScanline Bus{..} = do
     rDot <- readIORef renderedDot
     when (rDot < 240) $ do
-        cy <- readIORef scanlineCycle
+        cy <- readScalarInt busScalars 13
         let curDot = min 240 (cy `div` 4)
         when (curDot > rDot) $ do
             hook <- readIORef ppuFlushHook

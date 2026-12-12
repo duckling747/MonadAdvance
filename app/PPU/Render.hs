@@ -1,3 +1,4 @@
+{-# LANGUAGE StrictData, UnboxedTuples, BangPatterns #-}
 
 {-# LANGUAGE RecordWildCards #-}
 
@@ -150,12 +151,11 @@ renderScanlineRange bus RenderBuffers{..} fb y xStart xEnd =
             let bgMode = dispcnt .&. 0x7
 
             case bgMode of
-                0 ->
-                    forM_ [0..3] $ \bg ->
-                        if testBit dispcnt (8 + bg)
-                            then renderRegularBgLine
-                                bus bgColor bgPrio bgPresent winMask y bg
-                            else pure ()
+                0 -> do
+                    when (testBit dispcnt 8)  $ renderRegularBgLine bus bgColor bgPrio bgPresent winMask y 0
+                    when (testBit dispcnt 9)  $ renderRegularBgLine bus bgColor bgPrio bgPresent winMask y 1
+                    when (testBit dispcnt 10) $ renderRegularBgLine bus bgColor bgPrio bgPresent winMask y 2
+                    when (testBit dispcnt 11) $ renderRegularBgLine bus bgColor bgPrio bgPresent winMask y 3
 
                 1 -> do
                     forM_ [0, 1] $ \bg ->
@@ -237,35 +237,7 @@ renderScanlineRange bus RenderBuffers{..} fb y xStart xEnd =
                 evy = min 16
                     (fromIntegral (bldyRaw .&. 0x1F) :: Int)
 
-            -- Compose visible candidates across [xStart, xEnd) in actual priority order (unrolled, zero foldM closures).
-            let checkBgTop !bg !x !m !tp !tt !topBit !topC !topSemi = do
-                    let !i = bg * 240 + x
-                    pres <- MV.unsafeRead bgPresent i
-                    if pres && testBit m bg
-                        then do
-                            p <- MV.unsafeRead bgPrio i
-                            if p < tp || (p == tp && bg < tt)
-                                then do
-                                    c <- MV.unsafeRead bgColor i
-                                    pure (p, bg, bg, c, False)
-                                else pure (tp, tt, topBit, topC, topSemi)
-                        else pure (tp, tt, topBit, topC, topSemi)
-
-                checkBgSec !bg !x !m !tp !tt !sp !st !secBit !secC = do
-                    let !i = bg * 240 + x
-                    pres <- MV.unsafeRead bgPresent i
-                    if pres && testBit m bg
-                        then do
-                            p <- MV.unsafeRead bgPrio i
-                            let !gtTop = p > tp || (p == tp && bg > tt)
-                                !ltSec = p < sp || (p == sp && bg < st)
-                            if gtTop && ltSec
-                                then do
-                                    c <- MV.unsafeRead bgColor i
-                                    pure (p, bg, bg, c)
-                                else pure (sp, st, secBit, secC)
-                        else pure (sp, st, secBit, secC)
-
+            -- Compose visible candidates across [xStart, xEnd) with zero per-pixel heap tuple allocations.
             let goComp !x
                   | x >= xEnd = pure ()
                   | otherwise = do
@@ -274,25 +246,83 @@ renderScanlineRange bus RenderBuffers{..} fb y xStart xEnd =
                     oS <- MV.unsafeRead objSemi x
                     m  <- MV.unsafeRead winMask x
 
+                    p0 <- MV.unsafeRead bgPresent x
+                    p1 <- MV.unsafeRead bgPresent (240 + x)
+                    p2 <- MV.unsafeRead bgPresent (480 + x)
+                    p3 <- MV.unsafeRead bgPresent (720 + x)
+
+                    pr0 <- if p0 && testBit m 0 then MV.unsafeRead bgPrio x else pure 4
+                    pr1 <- if p1 && testBit m 1 then MV.unsafeRead bgPrio (240 + x) else pure 4
+                    pr2 <- if p2 && testBit m 2 then MV.unsafeRead bgPrio (480 + x) else pure 4
+                    pr3 <- if p3 && testBit m 3 then MV.unsafeRead bgPrio (720 + x) else pure 4
+
+                    c0 <- if pr0 < 4 then MV.unsafeRead bgColor x else pure 0
+                    c1 <- if pr1 < 4 then MV.unsafeRead bgColor (240 + x) else pure 0
+                    c2 <- if pr2 < 4 then MV.unsafeRead bgColor (480 + x) else pure 0
+                    c3 <- if pr3 < 4 then MV.unsafeRead bgColor (720 + x) else pure 0
+
                     let !objVis = testBit dispcnt 12 && oP < 4 && testBit m 4
-                        (!tp0, !tt0, !topBit0, !topC0, !topSemi0) =
-                            if objVis then (oP, -1, 4, oC, oS)
-                                      else (4, 6, 5, backdrop, False)
+                        !tp0 = if objVis then oP else 4
+                        !tt0 = if objVis then (-1 :: Int) else 6
+                        !topBit0 = if objVis then (4 :: Int) else 5
+                        !topC0 = if objVis then oC else backdrop
+                        !topSemi0 = objVis && oS
 
-                    (!tp1, !tt1, !topBit1, !topC1, !topSemi1) <- checkBgTop 0 x m tp0 tt0 topBit0 topC0 topSemi0
-                    (!tp2, !tt2, !topBit2, !topC2, !topSemi2) <- checkBgTop 1 x m tp1 tt1 topBit1 topC1 topSemi1
-                    (!tp3, !tt3, !topBit3, !topC3, !topSemi3) <- checkBgTop 2 x m tp2 tt2 topBit2 topC2 topSemi2
-                    (!tp,  !tt,  !topBit,  !topC,  !topSemi)  <- checkBgTop 3 x m tp3 tt3 topBit3 topC3 topSemi3
+                        !win0 = pr0 < tp0 || (pr0 == tp0 && 0 < tt0)
+                        !tp1 = if win0 then pr0 else tp0
+                        !tt1 = if win0 then 0 else tt0
+                        !topBit1 = if win0 then 0 else topBit0
+                        !topC1 = if win0 then c0 else topC0
+                        !topSemi1 = not win0 && topSemi0
 
-                    let (!sp0, !st0, !secBit0, !secC0) =
-                            if topBit /= 4 && objVis && (oP > tp || (oP == tp && -1 > tt))
-                                then (oP, -1, 4, oC)
-                                else (4, 6, 5, backdrop)
+                        !win1 = pr1 < tp1 || (pr1 == tp1 && 1 < tt1)
+                        !tp2 = if win1 then pr1 else tp1
+                        !tt2 = if win1 then 1 else tt1
+                        !topBit2 = if win1 then 1 else topBit1
+                        !topC2 = if win1 then c1 else topC1
+                        !topSemi2 = not win1 && topSemi1
 
-                    (!sp1, !st1, !secBit1, !secC1) <- checkBgSec 0 x m tp tt sp0 st0 secBit0 secC0
-                    (!sp2, !st2, !secBit2, !secC2) <- checkBgSec 1 x m tp tt sp1 st1 secBit1 secC1
-                    (!sp3, !st3, !secBit3, !secC3) <- checkBgSec 2 x m tp tt sp2 st2 secBit2 secC2
-                    (_,    _,    !secBit,  !secC)  <- checkBgSec 3 x m tp tt sp3 st3 secBit3 secC3
+                        !win2 = pr2 < tp2 || (pr2 == tp2 && 2 < tt2)
+                        !tp3 = if win2 then pr2 else tp2
+                        !tt3 = if win2 then 2 else tt2
+                        !topBit3 = if win2 then 2 else topBit2
+                        !topC3 = if win2 then c2 else topC2
+                        !topSemi3 = not win2 && topSemi2
+
+                        !win3 = pr3 < tp3 || (pr3 == tp3 && 3 < tt3)
+                        !tp = if win3 then pr3 else tp3
+                        !tt = if win3 then 3 else tt3
+                        !topBit = if win3 then 3 else topBit3
+                        !topC = if win3 then c3 else topC3
+                        !topSemi = not win3 && topSemi3
+
+                        !objSec = topBit /= 4 && objVis && (oP > tp || (oP == tp && -1 > tt))
+                        !sp0 = if objSec then oP else 4
+                        !st0 = if objSec then (-1 :: Int) else 6
+                        !secBit0 = if objSec then (4 :: Int) else 5
+                        !secC0 = if objSec then oC else backdrop
+
+                        !swin0 = pr0 < 4 && (pr0 > tp || (pr0 == tp && 0 > tt)) && (pr0 < sp0 || (pr0 == sp0 && 0 < st0))
+                        !sp1 = if swin0 then pr0 else sp0
+                        !st1 = if swin0 then 0 else st0
+                        !secBit1 = if swin0 then 0 else secBit0
+                        !secC1 = if swin0 then c0 else secC0
+
+                        !swin1 = pr1 < 4 && (pr1 > tp || (pr1 == tp && 1 > tt)) && (pr1 < sp1 || (pr1 == sp1 && 1 < st1))
+                        !sp2 = if swin1 then pr1 else sp1
+                        !st2 = if swin1 then 1 else st1
+                        !secBit2 = if swin1 then 1 else secBit1
+                        !secC2 = if swin1 then c1 else secC1
+
+                        !swin2 = pr2 < 4 && (pr2 > tp || (pr2 == tp && 2 > tt)) && (pr2 < sp2 || (pr2 == sp2 && 2 < st2))
+                        !sp3 = if swin2 then pr2 else sp2
+                        !st3 = if swin2 then 2 else st2
+                        !secBit3 = if swin2 then 2 else secBit2
+                        !secC3 = if swin2 then c2 else secC2
+
+                        !swin3 = pr3 < 4 && (pr3 > tp || (pr3 == tp && 3 > tt)) && (pr3 < sp3 || (pr3 == sp3 && 3 < st3))
+                        !secBit = if swin3 then 3 else secBit3
+                        !secC = if swin3 then c3 else secC3
 
                     let hasSecond = topBit /= 5 && secBit <= 5 && testBit bldcnt (8 + secBit)
                         forceSemi = topBit == 4 && topSemi && hasSecond
@@ -446,6 +476,7 @@ renderRegularBgLine bus bgColor bgPrio bgPresent winMask y bg = do
             2 -> (255, 511)
             _ -> (511, 511)
 
+        useMosH = mosEn && bgMosH > 1
         effY    = if mosEn && bgMosV > 1 then y - (y `mod` bgMosV) else y
         sy      = (effY + vofs) .&. hMask
         tileY   = sy `shiftR` 3
@@ -456,7 +487,7 @@ renderRegularBgLine bus bgColor bgPrio bgPresent winMask y bg = do
             | otherwise = do
                 m <- MV.unsafeRead winMask x
                 when (testBit m bg) $ do
-                    let effX    = if mosEn && bgMosH > 1 then x - (x `mod` bgMosH) else x
+                    let effX    = if useMosH then x - (x `mod` bgMosH) else x
                         sx      = (effX + hofs) .&. wMask
                         tileX   = sx `shiftR` 3
                         inTileX = sx .&. 7
@@ -516,7 +547,8 @@ renderAffineBgLine bus bgColor bgPrio bgPresent winMask y bg = do
 
     startX0 <- readIORef refXVar
     startY0 <- readIORef refYVar
-    let yBack  = if mosEn && bgMosV > 1 then fromIntegral (y `mod` bgMosV) :: Int32 else 0
+    let useMosH = mosEn && bgMosH > 1
+        yBack   = if mosEn && bgMosV > 1 then fromIntegral (y `mod` bgMosV) :: Int32 else 0
         startX = startX0 - fromIntegral pb * yBack
         startY = startY0 - fromIntegral pd * yBack
 
@@ -525,7 +557,7 @@ renderAffineBgLine bus bgColor bgPrio bgPresent winMask y bg = do
             | otherwise = do
                 m <- MV.unsafeRead winMask x
                 when (testBit m bg) $ do
-                    let effX = if mosEn && bgMosH > 1 then x - (x `mod` bgMosH) else x
+                    let effX = if useMosH then x - (x `mod` bgMosH) else x
                         x32  = fromIntegral effX :: Int32
                         tx0 = fromIntegral ((startX + fromIntegral pa * x32) `shiftR` 8) :: Int
                         ty0 = fromIntegral ((startY + fromIntegral pc * x32) `shiftR` 8) :: Int

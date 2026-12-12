@@ -9,7 +9,6 @@ import Data.Bits ((.&.), (.|.), clearBit, setBit, shiftL, shiftR)
 import Data.ByteString.Unsafe (unsafePackCStringLen)
 import Foreign.Marshal.Alloc (mallocBytes, free)
 import Control.Monad (when, void)
-import Data.Foldable (forM_)
 import Data.IORef (readIORef, writeIORef)
 import Data.Vector.Storable.Mutable qualified as SMV
 import Data.Vector.Unboxed.Mutable qualified as MV
@@ -17,6 +16,7 @@ import Data.Word (Word8, Word16, Word32)
 import Foreign.Marshal.Utils (with)
 import Foreign.Storable (pokeElemOff)
 import Foreign.Ptr (Ptr, castPtr, nullFunPtr, nullPtr)
+import Memory.Bus (readScalarInt, writeScalarInt)
 import Memory.Bus (halted, Bus(..), loadSaveFile, newBus, writeSaveFile, stepTimers)
 import PPU.PPU (beginScanline, enterHBlank)
 import PPU.Render (newRenderBuffers)
@@ -70,7 +70,7 @@ runSdlEmulator savPath cart = do
 
     bus   <- newBus cart
     loadSaveFile bus savPath
-    cpu   <- newCPU
+    cpu   <- newCPU cart
     fb    <- SMV.replicate (240 * 160) (0xFF000000 :: Word32)
     prevFb <- SMV.replicate (240 * 160) 0
     rbufs <- newRenderBuffers
@@ -80,23 +80,29 @@ runSdlEmulator savPath cart = do
     let frameLoop :: Int -> IO ()
         frameLoop frame = do
             frameStart <- SDL.ticks
-            -- Active display (lines 0..159): 960 draw cycles -> render & HBlank -> 272 HBlank cycles
-            forM_ [0..159 :: Int] $ \ln -> do
-                beginScanline cpu bus rbufs fb (fromIntegral ln)
-                runLine True 960
-                enterHBlank cpu bus rbufs fb (fromIntegral ln)
-                runLine False 272
+            let activeLoop !ln
+                    | ln >= 160 = pure ()
+                    | otherwise = do
+                        beginScanline cpu bus rbufs fb (fromIntegral ln)
+                        runLine True 960
+                        enterHBlank cpu bus rbufs fb (fromIntegral ln)
+                        runLine False 272
+                        activeLoop (ln + 1)
+            activeLoop (0 :: Int)
 
             events <- SDL.pollEvents
             let quit = any (isQuitEvent . SDL.eventPayload) events
             updateJoypad bus events
 
-            -- VBlank (lines 160..227)
-            forM_ [160..227 :: Int] $ \ln -> do
-                beginScanline cpu bus rbufs fb (fromIntegral ln)
-                runLine False 960
-                enterHBlank cpu bus rbufs fb (fromIntegral ln)
-                runLine False 272
+            let vblankLoop !ln
+                    | ln >= 228 = pure ()
+                    | otherwise = do
+                        beginScanline cpu bus rbufs fb (fromIntegral ln)
+                        runLine False 960
+                        enterHBlank cpu bus rbufs fb (fromIntegral ln)
+                        runLine False 272
+                        vblankLoop (ln + 1)
+            vblankLoop (160 :: Int)
 
             dirty <- readIORef (saveDirty bus)
             when (dirty > 0) $
@@ -170,12 +176,12 @@ runSdlEmulator savPath cart = do
                 | remaining <= 0 =
                     when (acc > 0) $ void $ stepTimers bus (fromIntegral acc)
                 | otherwise = do
-                    stalls <- readIORef (dmaStallCycles bus)
+                    stalls <- readScalarInt (busScalars bus) 11
                     if stalls > 0
                         then do
                             let takeStall = min remaining stalls
                                 acc'      = acc + takeStall
-                            writeIORef (dmaStallCycles bus) (stalls - takeStall)
+                            writeScalarInt (busScalars bus) 11 (stalls - takeStall)
                             if acc' >= 64
                                 then do
                                     _ <- stepTimers bus (fromIntegral acc')
@@ -186,9 +192,11 @@ runSdlEmulator savPath cart = do
                             if isHalted
                                 then void $ stepTimers bus (fromIntegral (acc + remaining))
                                 else do
-                                    when isDraw $ writeIORef (scanlineCycle bus) (totalCycles - remaining)
-                                    (ok, cycles) <- stepCPU cpu bus
-                                    if not ok
+                                    when isDraw $ writeScalarInt (busScalars bus) 13 (totalCycles - remaining)
+                                    stepCPU cpu bus
+                                    okInt <- readScalarInt (busScalars bus) 14
+                                    cycles <- readScalarInt (busScalars bus) 15
+                                    if okInt == 0
                                         then when (acc > 0) $ void $ stepTimers bus (fromIntegral acc)
                                         else do
                                             let used = max 1 cycles

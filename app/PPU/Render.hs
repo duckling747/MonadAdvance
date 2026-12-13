@@ -482,42 +482,51 @@ renderRegularBgLine bus bgColor bgPrio bgPresent winMask y bg = do
         tileY   = sy `shiftR` 3
         inTileY = sy .&. 7
 
-    let goReg !x
+    let sbOffY = case sizeCode of
+            2 -> if tileY >= 32 then 0x800 else 0
+            3 -> if tileY >= 32 then 0x1000 else 0
+            _ -> 0
+        rowMapBase = screenBase + sbOffY + ((tileY .&. 31) * 32) * 2
+        goReg !x !cachedTileX !cachedEntry
             | x >= 240 = pure ()
             | otherwise = do
                 m <- MV.unsafeRead winMask x
-                when (testBit m bg) $ do
-                    let effX    = if useMosH then x - (x `mod` bgMosH) else x
-                        sx      = (effX + hofs) .&. wMask
-                        tileX   = sx `shiftR` 3
-                        inTileX = sx .&. 7
-                        sbOff = case sizeCode of
-                            1 -> if tileX >= 32 then 0x800 else 0
-                            2 -> if tileY >= 32 then 0x800 else 0
-                            3 -> (if tileX >= 32 then 0x800 else 0) + (if tileY >= 32 then 0x1000 else 0)
-                            _ -> 0
-                        entryAddr = (screenBase + sbOff + (((tileY .&. 31) * 32 + (tileX .&. 31)) * 2)) .&. 0xFFFE
-                    entry <- readVram16 bus entryAddr
-                    let tileNum = fromIntegral (entry .&. 0x3FF) :: Int
-                        hFlip   = testBit entry 10
-                        vFlip   = testBit entry 11
-                        palBank = fromIntegral ((entry `shiftR` 12) .&. 0xF) :: Int
-                        px = if hFlip then 7 - inTileX else inTileX
-                        py = if vFlip then 7 - inTileY else inTileY
-                    colorIdx <- if is8bpp
-                        then do
-                            let addr = (charBase + tileNum * 64 + py * 8 + px) .&. 0xFFFF
-                            fromIntegral <$> MV.unsafeRead (vram bus) addr
-                        else do
-                            let addr = (charBase + tileNum * 32 + py * 4 + (px `shiftR` 1)) .&. 0xFFFF
-                            byte <- MV.unsafeRead (vram bus) addr
-                            let nibble = if testBit px 0 then byte `shiftR` 4 else byte .&. 0xF
-                            pure (if nibble == 0 then 0 else palBank * 16 + fromIntegral nibble)
-                    when (colorIdx /= 0) $ do
-                        argb <- bgr555ToArgb <$> readPal16 bus colorIdx
-                        pushBgPixel bgColor bgPrio bgPresent x argb prio bg
-                goReg (x + 1)
-    goReg 0
+                if not (testBit m bg)
+                    then goReg (x + 1) cachedTileX cachedEntry
+                    else do
+                        let effX    = if useMosH then x - (x `mod` bgMosH) else x
+                            sx      = (effX + hofs) .&. wMask
+                            tileX   = sx `shiftR` 3
+                            inTileX = sx .&. 7
+                        entry <- if tileX == cachedTileX
+                            then pure cachedEntry
+                            else do
+                                let sbOffX = case sizeCode of
+                                        1 -> if tileX >= 32 then 0x800 else 0
+                                        3 -> if tileX >= 32 then 0x800 else 0
+                                        _ -> 0
+                                    entryAddr = (rowMapBase + sbOffX + ((tileX .&. 31) * 2)) .&. 0xFFFE
+                                readVram16 bus entryAddr
+                        let tileNum = fromIntegral (entry .&. 0x3FF) :: Int
+                            hFlip   = testBit entry 10
+                            vFlip   = testBit entry 11
+                            palBank = fromIntegral ((entry `shiftR` 12) .&. 0xF) :: Int
+                            px = if hFlip then 7 - inTileX else inTileX
+                            py = if vFlip then 7 - inTileY else inTileY
+                        colorIdx <- if is8bpp
+                            then do
+                                let addr = (charBase + tileNum * 64 + py * 8 + px) .&. 0xFFFF
+                                fromIntegral <$> MV.unsafeRead (vram bus) addr
+                            else do
+                                let addr = (charBase + tileNum * 32 + py * 4 + (px `shiftR` 1)) .&. 0xFFFF
+                                byte <- MV.unsafeRead (vram bus) addr
+                                let nibble = if testBit px 0 then byte `shiftR` 4 else byte .&. 0xF
+                                pure (if nibble == 0 then 0 else palBank * 16 + fromIntegral nibble)
+                        when (colorIdx /= 0) $ do
+                            argb <- bgr555ToArgb <$> readPal16 bus colorIdx
+                            pushBgPixel bgColor bgPrio bgPresent x argb prio bg
+                        goReg (x + 1) tileX entry
+    goReg 0 (-1) 0
 
 renderAffineBgLine
     :: Bus -> IOVector Word32 -> IOVector Int -> IOVector Bool

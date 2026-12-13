@@ -366,8 +366,8 @@ stepCPU cpu bus = do
                     pipeOp2 <- MV.unsafeRead ps 6
                     let op16 = fromIntegral opcode :: Word16
                         p16  = fromIntegral pipeOp2 :: Word16
-                        op32 = fromIntegral p16 .|. (fromIntegral p16 `shiftL` 16)
-                    writeIORef (lastOpcode bus) op32
+                        op32 = (fromIntegral p16 .|. (fromIntegral p16 `shiftL` 16)) :: Word32
+                    writeScalarW64 (busScalars bus) 20 . fromIntegral $ op32
                     instruction <-
                         if region >= 0x08 && region <= 0x0D
                             then do
@@ -389,7 +389,7 @@ stepCPU cpu bus = do
                         else writeScalarInt (busScalars bus) 14 0 >> writeScalarInt (busScalars bus) 15 0
                 else do
                     pipeOp2 <- MV.unsafeRead ps 6
-                    writeIORef (lastOpcode bus) pipeOp2
+                    writeScalarW64 (busScalars bus) 20 . fromIntegral $ pipeOp2
                     let condition =
                             decodeCondition
                                 (fromIntegral ((opcode `shiftR` 28) .&. 0xF))

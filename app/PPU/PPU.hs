@@ -8,10 +8,10 @@ import Data.Bits ((.&.), (.|.), clearBit, setBit, shiftR, testBit, Bits (shiftL)
 import Data.Vector.Storable.Mutable qualified as SMV
 import Data.Word (Word16, Word32)
 import Data.Int (Int16, Int32)
-import Memory.Bus (writeScalarInt)
-import Memory.Bus (Bus (bg2RefX, bg2RefY, bg3RefX, bg3RefY, ppuFlushHook, renderedDot, busScalars), raiseIrqFlag, read16, runVBlankDma, write16, runHBlankDma, read32)
+import Memory.Bus (readScalarInt, writeScalarInt)
+import Memory.Bus (Bus (bg2RefX, bg2RefY, bg3RefX, bg3RefY, ppuFlushHook, busScalars), raiseIrqFlag, read16, runVBlankDma, write16, runHBlankDma, read32)
 import PPU.Render (RenderBuffers, renderScanlineRange)
-import Data.IORef (modifyIORef', readIORef, writeIORef)
+import Data.IORef (modifyIORef', writeIORef)
 import Control.Monad (when)
 
 deliverIrqs :: CPU -> Bus -> IO ()
@@ -32,14 +32,14 @@ beginScanline cpu bus rbufs fb line = do
     if line < 160
         then do
             writeScalarInt (busScalars bus) 13 0
-            writeIORef (renderedDot bus) 0
+            writeScalarInt (busScalars bus) 36 0
             writeIORef (ppuFlushHook bus) $ \targetDot -> do
-                prev <- readIORef (renderedDot bus)
+                prev <- readScalarInt (busScalars bus) 36
                 when (targetDot > prev) $ do
                     renderScanlineRange bus rbufs fb (fromIntegral line) prev targetDot
-                    writeIORef (renderedDot bus) targetDot
+                    writeScalarInt (busScalars bus) 36 targetDot
         else do
-            writeIORef (renderedDot bus) 240
+            writeScalarInt (busScalars bus) 36 240
             writeIORef (ppuFlushHook bus) (\_ -> pure ())
 
     dispstat <- read16 bus 0x04000004
@@ -71,10 +71,10 @@ beginScanline cpu bus rbufs fb line = do
 enterHBlank :: CPU -> Bus -> RenderBuffers -> SMV.IOVector Word32 -> Word16 -> IO ()
 enterHBlank cpu bus rbufs fb line = do
     when (line < 160) $ do
-        prev <- readIORef (renderedDot bus)
+        prev <- readScalarInt (busScalars bus) 36
         when (prev < 240) $
             renderScanlineRange bus rbufs fb (fromIntegral line) prev 240
-        writeIORef (renderedDot bus) 240
+        writeScalarInt (busScalars bus) 36 240
         writeIORef (ppuFlushHook bus) (\_ -> pure ())
         pb2 <- fromIntegral <$> read16 bus 0x04000022 :: IO Int16
         pd2 <- fromIntegral <$> read16 bus 0x04000026 :: IO Int16

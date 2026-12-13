@@ -247,8 +247,10 @@ newBus cart = do
     gyroShift    <- newIORef 0x06C0
     tiltX        <- newIORef 0x03A0
     tiltY        <- newIORef 0x03A0
-    busScalars   <- MV.replicate 32 0
+    busScalars   <- MV.replicate 48 0
     MV.unsafeWrite busScalars 10 0x7FFF
+    MV.unsafeWrite busScalars 22 375
+    MV.unsafeWrite busScalars 36 240
     let rom = romData cart
         cartSaveType = saveType cart
         cartSensorType = sensorType cart
@@ -331,7 +333,7 @@ read8 Bus{..} addr = case addr `shiftR` 24 of
                 let shiftAmt = fromIntegral (addr .&. 3) * 8
                 pure (fromIntegral ((w `shiftR` shiftAmt) .&. 0xFF))
             else do
-                op <- readIORef lastOpcode
+                op <- (fromIntegral <$> readScalarW64 busScalars 20 :: IO Word32)
                 let shiftAmt = fromIntegral (addr .&. 3) * 8
                 pure (fromIntegral ((op `shiftR` shiftAmt) .&. 0xFF))
     0x02 -> MV.unsafeRead ewram   (fromIntegral (addr .&. 0x3FFFF))
@@ -372,7 +374,7 @@ read8 Bus{..} addr = case addr `shiftR` 24 of
                         in if offset < V.length rom
                             then pure (rom V.! offset)
                             else do
-                                op <- readIORef lastOpcode
+                                op <- (fromIntegral <$> readScalarW64 busScalars 20 :: IO Word32)
                                 let shiftAmt = fromIntegral (addr .&. 3) * 8
                                 pure (fromIntegral ((op `shiftR` shiftAmt) .&. 0xFF))
     r | r == 0x0E || r == 0x0F ->
@@ -395,7 +397,7 @@ read8 Bus{..} addr = case addr `shiftR` 24 of
                             bank <- readIORef flashBank
                             MV.read flash (bank * 0x10000 + off)
     _ -> do
-        op <- readIORef lastOpcode
+        op <- (fromIntegral <$> readScalarW64 busScalars 20 :: IO Word32)
         let shiftAmt = fromIntegral (addr .&. 3) * 8
         pure (fromIntegral ((op `shiftR` shiftAmt) .&. 0xFF))
 
@@ -431,7 +433,7 @@ read16 bus@Bus{..} addr =
                             then pure (fromIntegral (V.unsafeIndex rom off)
                                    .|. (fromIntegral (V.unsafeIndex rom (off + 1)) `shiftL` 8))
                             else do
-                                op <- readIORef lastOpcode
+                                op <- (fromIntegral <$> readScalarW64 busScalars 20 :: IO Word32)
                                 let shiftAmt = fromIntegral (aligned .&. 2) * 8
                                 pure (fromIntegral ((op `shiftR` shiftAmt) .&. 0xFFFF))
         _ -> do
@@ -1537,12 +1539,12 @@ executeDmaTransfer bus ch base ctrl = do
                     if is32Bit
                         then do
                             v <- read32 bus sAddr
-                            writeIORef (lastOpcode bus) v
+                            writeScalarW64 (busScalars bus) 20 . fromIntegral $ v
                             write32 bus dAddr v
                         else do
                             v <- read16 bus sAddr
-                            let v32 = fromIntegral v .|. (fromIntegral v `shiftL` 16)
-                            writeIORef (lastOpcode bus) v32
+                            let v32 = (fromIntegral v .|. (fromIntegral v `shiftL` 16)) :: Word32
+                            writeScalarW64 (busScalars bus) 20 . fromIntegral $ v32
                             write16 bus dAddr v
                     dmaLoop (i + 1)
                         (fromIntegral (fromIntegral sAddr + sStep :: Int64))
@@ -1782,7 +1784,7 @@ updateWaitStates Bus{..} = do
 
 flushPpuMidScanline :: Bus -> IO ()
 flushPpuMidScanline Bus{..} = do
-    rDot <- readIORef renderedDot
+    rDot <- readScalarInt busScalars 36
     when (rDot < 240) $ do
         cy <- readScalarInt busScalars 13
         let curDot = min 240 (cy `div` 4)

@@ -758,8 +758,8 @@ executeLoadStore cpu bus pc thumb load transferWidth baseReg dest
                     fromIntegral <$> read8 bus address
 
                 Halfword -> do
-                    raw <- fromIntegral <$> read16 bus address
-                    pure (if testBit address 0 then raw `rotateR` 8 else raw)
+                    raw <- read16 bus address
+                    pure (fromIntegral (if testBit address 0 then raw `rotateR` 8 else raw))
 
                 Word -> do
                     raw <- read32 bus address

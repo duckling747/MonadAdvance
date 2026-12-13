@@ -39,12 +39,12 @@ data Cartridge = Cartridge
 
 detectSaveType :: ByteString -> SaveType
 detectSaveType raw
-    | BS8.pack "SRAM_V"     `BS.isInfixOf` raw = SaveSRAM
-    | BS8.pack "SRAM_F_V"   `BS.isInfixOf` raw = SaveSRAM
+    | BS8.pack "EEPROM_V"   `BS.isInfixOf` raw = SaveEEPROM
     | BS8.pack "FLASH1M_V"  `BS.isInfixOf` raw = SaveFlash128K
     | BS8.pack "FLASH512_V" `BS.isInfixOf` raw = SaveFlash64K
     | BS8.pack "FLASH_V"    `BS.isInfixOf` raw = SaveFlash64K
-    | BS8.pack "EEPROM_V"   `BS.isInfixOf` raw = SaveEEPROM
+    | BS8.pack "SRAM_F_V"   `BS.isInfixOf` raw = SaveSRAM
+    | BS8.pack "SRAM_V"     `BS.isInfixOf` raw = SaveSRAM
     | otherwise                                = SaveSRAM
 
 detectSensorType :: String -> SensorType

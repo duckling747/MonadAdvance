@@ -60,6 +60,7 @@ data Bus = Bus
     , eepromBuffer  :: IORef [Word8]
     , eepromOut     :: IORef Word64
     , eepromBits    :: IORef Int
+    , eepromAddrBits :: IORef Int
     , halted        :: IORef Bool
     , bg2RefX       :: IORef Int32
     , bg2RefY       :: IORef Int32
@@ -190,6 +191,7 @@ newBus cart = do
     eepromBuffer  <- newIORef []
     eepromOut     <- newIORef 0
     eepromBits    <- newIORef 0
+    eepromAddrBits <- newIORef 0
     halted        <- newIORef False
     bg2RefX       <- newIORef 0
     bg2RefY       <- newIORef 0
@@ -384,7 +386,7 @@ read8 Bus{..} addr = case addr `shiftR` 24 of
     0x06 -> MV.unsafeRead vram    (vramOffset addr)
     0x07 -> MV.unsafeRead oam     (fromIntegral (addr .&. 0x3FF))
     r | r >= 0x08 && r <= 0x0D ->
-        if cartSaveType == SaveEEPROM && (addr .&. 0x01FFFF00) == 0x01FFFF00
+        if cartSaveType == SaveEEPROM && r == 0x0D && (V.length rom <= 0x01000000 || (addr .&. 0x01FFFF00) == 0x01FFFF00)
             then do
                 remBits <- readIORef eepromBits
                 if remBits > 0
@@ -441,8 +443,18 @@ read16 bus@Bus{..} addr =
         0x03 -> rdVec16 iwram (fromIntegral (aligned .&. 0x7FFF))
         0x06 -> rdVec16 vram  (vramOffset aligned)
         r | r >= 0x08 && r <= 0x0D
-            && not (cartSaveType == SaveEEPROM
-                    && (aligned .&. 0x01FFFF00) == 0x01FFFF00) -> do
+            && cartSaveType == SaveEEPROM
+            && r == 0x0D && (V.length rom <= 0x01000000 || (aligned .&. 0x01FFFF00) == 0x01FFFF00) -> do
+                remBits <- readIORef eepromBits
+                if remBits > 0
+                    then do
+                        out <- readIORef eepromOut
+                        let b = fromIntegral ((out `shiftR` (remBits - 1)) .&. 1) :: Word16
+                        writeIORef eepromBits (remBits - 1)
+                        pure b
+                    else pure 1
+        r | r >= 0x08 && r <= 0x0D
+            && not (cartSaveType == SaveEEPROM && r == 0x0D && (V.length rom <= 0x01000000 || (aligned .&. 0x01FFFF00) == 0x01FFFF00)) -> do
                 gCtrl <- readIORef gpioCtrl
                 if testBit gCtrl 0 && (aligned == 0x080000C4 || aligned == 0x080000C6 || aligned == 0x080000C8)
                     then case aligned of
@@ -476,8 +488,7 @@ read32 bus@Bus{..} addr =
         0x03 -> rdVec32 iwram (fromIntegral (aligned .&. 0x7FFF))
         0x06 -> rdVec32 vram  (vramOffset aligned)
         r | r >= 0x08 && r <= 0x0D
-            && not (cartSaveType == SaveEEPROM
-                    && (aligned .&. 0x01FFFF00) == 0x01FFFF00) ->
+            && not (cartSaveType == SaveEEPROM && r == 0x0D && (V.length rom <= 0x01000000 || (aligned .&. 0x01FFFF00) == 0x01FFFF00)) ->
                 let off = fromIntegral (aligned .&. 0x01FFFFFF)
                 in if off + 3 < V.length rom
                     then pure (fromIntegral (V.unsafeIndex rom off)
@@ -814,7 +825,7 @@ write16 bus@Bus{..} addr val =
                 writeGpio16 bus aligned val
         r | r >= 0x08 && r <= 0x0D
             && cartSaveType == SaveEEPROM
-            && (aligned .&. 0x01FFFF00) == 0x01FFFF00 ->
+            && r == 0x0D && (V.length rom <= 0x01000000 || (aligned .&. 0x01FFFF00) == 0x01FFFF00) ->
                 writeEepromBit bus (fromIntegral (val .&. 1))
         _ -> do
             write8 bus aligned       (fromIntegral val)
@@ -823,12 +834,13 @@ write16 bus@Bus{..} addr val =
 writeEepromBit :: Bus -> Word8 -> IO ()
 writeEepromBit Bus{..} bitVal = do
     buf <- readIORef eepromBuffer
+    addrBits <- readIORef eepromAddrBits
     let nextBuf = buf ++ [bitVal]
         len     = length nextBuf
         bitsToWord bs = foldl (\acc b -> (acc `shiftL` 1) .|. fromIntegral b) (0 :: Word64) bs
     case nextBuf of
         -- 6-bit address (512B EEPROM): Read (1,1 + 6 addr + 1 stop = 9 bits)
-        (1 : 1 : rest) | len == 9 -> do
+        (1 : 1 : rest) | len == 9 && addrBits /= 14 -> do
             let blockAddr = fromIntegral (bitsToWord (take 6 rest)) :: Int
                 base      = blockAddr * 8
             val64 <- foldl (\acc i -> do
@@ -839,7 +851,7 @@ writeEepromBit Bus{..} bitVal = do
             writeIORef eepromBits 68 -- 4 dummy bits + 64 data bits
             writeIORef eepromBuffer []
         -- 6-bit address (512B EEPROM): Write (1,0 + 6 addr + 64 data + 1 stop = 73 bits)
-        (1 : 0 : rest) | len == 73 -> do
+        (1 : 0 : rest) | len == 73 && addrBits /= 14 -> do
             let blockAddr = fromIntegral (bitsToWord (take 6 rest)) :: Int
                 dataBits  = take 64 (drop 6 rest)
                 val64     = bitsToWord dataBits
@@ -850,7 +862,7 @@ writeEepromBit Bus{..} bitVal = do
             writeIORef' saveDirty 120
             writeIORef eepromBuffer []
         -- 14-bit address (8KB EEPROM): Read (1,1 + 14 addr + 1 stop = 17 bits)
-        (1 : 1 : rest) | len == 17 -> do
+        (1 : 1 : rest) | len == 17 && addrBits == 14 -> do
             let blockAddr = fromIntegral (bitsToWord (take 14 rest)) :: Int
                 base      = (blockAddr .&. 0x3FF) * 8
             val64 <- foldl (\acc i -> do
@@ -861,7 +873,7 @@ writeEepromBit Bus{..} bitVal = do
             writeIORef eepromBits 68
             writeIORef eepromBuffer []
         -- 14-bit address (8KB EEPROM): Write (1,0 + 14 addr + 64 data + 1 stop = 81 bits)
-        (1 : 0 : rest) | len == 81 -> do
+        (1 : 0 : rest) | len == 81 && addrBits == 14 -> do
             let blockAddr = fromIntegral (bitsToWord (take 14 rest)) :: Int
                 dataBits  = take 64 (drop 14 rest)
                 val64     = bitsToWord dataBits
@@ -1537,6 +1549,9 @@ executeDmaTransfer bus ch base ctrl = do
                     dmaLoop (i + 1)
                         (fromIntegral (fromIntegral sAddr + sStep :: Int64))
                         (fromIntegral (fromIntegral dAddr + dStep :: Int64))
+        when (cartSaveType bus == SaveEEPROM && (dst `shiftR` 24) == 0x0D && (V.length (rom bus) <= 0x01000000 || (dst .&. 0x01FFFF00) == 0x01FFFF00)) $
+            if count == 17 || count == 81 then writeIORef (eepromAddrBits bus) 14
+            else when (count == 9 || count == 73) $ writeIORef (eepromAddrBits bus) 6
         dmaLoop 0 src dst
 
         let !nextSrc = fromIntegral (fromIntegral src + fromIntegral count * sStep :: Int64) :: Word32

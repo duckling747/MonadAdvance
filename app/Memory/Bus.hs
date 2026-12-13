@@ -646,6 +646,14 @@ write8 bus@Bus{..} addr val = case addr `shiftR` 24 of
         0x130 -> pure ()
         0x131 -> pure ()
 
+        0x200 -> do
+            MV.write ioRegs 0x200 val
+            ifL <- MV.read ioRegs 0x202
+            when ((val .&. ifL) /= 0) $ writeIORef halted False
+        0x201 -> do
+            MV.write ioRegs 0x201 val
+            ifH <- MV.read ioRegs 0x203
+            when ((val .&. ifH) /= 0) $ writeIORef halted False
         0x202 -> do
             cur <- MV.read ioRegs 0x202
             MV.write ioRegs 0x202 (cur .&. complement val)
@@ -1506,8 +1514,8 @@ drainPendingDmas bus = do
 
 executeDmaTransfer :: Bus -> Int -> Word32 -> Word16 -> IO ()
 executeDmaTransfer bus ch base ctrl = do
-        src    <- read32 bus base
-        dst    <- read32 bus (base + 4)
+        rawSrc <- read32 bus base
+        rawDst <- read32 bus (base + 4)
         rawCnt <- fromIntegral <$> read16 bus (base + 8)
             :: IO Word32
 
@@ -1519,6 +1527,9 @@ executeDmaTransfer bus ch base ctrl = do
                     else rawCnt
 
             is32Bit = testBit ctrl 10
+            alignMask = if is32Bit then complement 3 else complement 1
+            src = rawSrc .&. alignMask
+            dst = rawDst .&. alignMask
             step = (if is32Bit then 4 else 2) :: Int64
 
             dstAdj = (ctrl `shiftR` 5) .&. 3

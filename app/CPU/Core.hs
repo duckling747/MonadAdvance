@@ -601,9 +601,10 @@ executeInstruction cpu bus pc thumb instruction =
 
         MRS useSPSR rd -> do
             flags <- MV.unsafeRead (cpsr cpu) 0
+            let idx = bankIndex (parseMode flags)
             value <-
-                if useSPSR
-                    then MV.unsafeRead (spsr cpu) (bankIndex (parseMode flags))
+                if useSPSR && idx /= 0
+                    then MV.unsafeRead (spsr cpu) idx
                     else pure flags
             setReg cpu rd value
             setReg cpu 15 (pc + 4)
@@ -612,15 +613,17 @@ executeInstruction cpu bus pc thumb instruction =
         MSR useSPSR mask rm -> do
             value <- getReg cpu rm
             flags <- MV.unsafeRead (cpsr cpu) 0
-            if useSPSR
+            let mode    = parseMode flags
+                idx     = bankIndex mode
+                effMask = if mode == ModeUser then mask .&. 0xF0000000 else mask
+            if useSPSR && idx /= 0
                 then do
-                    let idx = bankIndex (parseMode flags)
                     old <- MV.unsafeRead (spsr cpu) idx
                     MV.unsafeWrite (spsr cpu) idx
-                        ((old .&. complement mask) .|. (value .&. mask))
+                        ((old .&. complement effMask) .|. (value .&. effMask))
                 else
                     writeCPSR cpu
-                        ((flags .&. complement mask) .|. (value .&. mask))
+                        ((flags .&. complement effMask) .|. (value .&. effMask))
             setReg cpu 15 (pc + 4)
             pure True
 

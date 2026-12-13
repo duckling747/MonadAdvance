@@ -22,7 +22,7 @@ import Control.Exception (SomeException, catch)
 import Data.Bits ((.&.), (.|.), clearBit, complement, setBit, shiftL, shiftR, testBit, Bits (xor))
 import Data.Word (Word8, Word16, Word32, Word64)
 import GHC.Float (castDoubleToWord64, castWord64ToDouble)
-import Data.Int (Int8, Int16, Int32, Int64)
+import Data.Int (Int8, Int32, Int64)
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
 import Data.ByteString qualified as BS
 import Data.Time.Calendar (toGregorian)
@@ -97,10 +97,7 @@ data Bus = Bus
     , reverbBufL    :: IOVector Double
     , reverbBufR    :: IOVector Double
     , reverbIdx     :: IORef Int
-    , audioDebugCount :: IORef Int
-    , audioOverflowDebugCount :: IORef Int
-    , audioTraceCount :: IORef Int
-    , audioBuf      :: SMV.IOVector Int16
+    , audioBuf      :: SMV.IOVector Float
     , audioBufLen   :: IORef Int
     , audioCycleSub :: IORef Word32
     , audioRateNum  :: IORef Word32
@@ -228,9 +225,6 @@ newBus cart = do
     reverbBufL    <- MV.replicate 2400 0
     reverbBufR    <- MV.replicate 2400 0
     reverbIdx     <- newIORef 0
-    audioDebugCount <- newIORef 0
-    audioOverflowDebugCount <- newIORef 0
-    audioTraceCount <- newIORef 0
     audioBuf      <- SMV.replicate 8192 0
     audioBufLen   <- newIORef 0
     audioCycleSub <- newIORef 0
@@ -345,20 +339,26 @@ raiseIrqFlag bus bitIdx = do
         else pure ()
 
 readBiosWord :: Word32 -> Word32
-readBiosWord = \case
-    0x18 -> 0xE92D500F
-    0x1C -> 0xE3A00301
-    0x20 -> 0xE28FE000
-    0x24 -> 0xE510F004
-    0x28 -> 0xE8BD500F
-    0x2C -> 0xE25EF004
-    _    -> 0xE1A00000
+readBiosWord addr
+    | addr >= 0x100 && addr < 0x220 =
+        let idx = (addr - 0x100) `shiftR` 3
+        in if testBit addr 2
+            then 0xE12FFF1E -- BX LR
+            else 0xEF000080 .|. idx -- SWI (0x80 + idx)
+    | otherwise = case addr of
+        0x18 -> 0xE92D500F
+        0x1C -> 0xE3A00301
+        0x20 -> 0xE28FE000
+        0x24 -> 0xE510F004
+        0x28 -> 0xE8BD500F
+        0x2C -> 0xE25EF004
+        _    -> 0xE1A00000
 
 read8 :: Bus -> Word32 -> IO Word8
 read8 Bus{..} addr = case addr `shiftR` 24 of
     0x00 -> if addr < 0x4000
             then do
-                w <- if addr < 0x40
+                w <- if addr < 0x40 || (addr >= 0x100 && addr < 0x220)
                         then do
                             let bw = readBiosWord (addr .&. complement 3)
                             writeIORef lastBiosWord bw
@@ -552,7 +552,6 @@ write8 bus@Bus{..} addr val = case addr `shiftR` 24 of
             when (testBit val 7) $ do
                 lo <- MV.read ioRegs 0x72
                 writeIORef' psgLen3 (256 - fromIntegral lo)
-                writeScalarDbl busScalars 8 0
         0x79 -> do
             MV.write ioRegs 0x79 val
             when ((val .&. 0xF8) == 0) $ writeIORef' psgEnv4 0
@@ -582,10 +581,12 @@ write8 bus@Bus{..} addr val = case addr `shiftR` 24 of
                 writeIORef' fifoAHead 0
                 writeIORef' fifoATail 0
                 writeIORef' fifoACount 0
+                serviceFifoDrq bus 1
             when (testBit val 7) $ do
                 writeIORef' fifoBHead 0
                 writeIORef' fifoBTail 0
                 writeIORef' fifoBCount 0
+                serviceFifoDrq bus 2
         0x84 ->
             if not (testBit val 7)
                 then do
@@ -619,30 +620,24 @@ write8 bus@Bus{..} addr val = case addr `shiftR` 24 of
             old <- MV.read ioRegs 0xBB
             MV.write ioRegs 0xBB val
             when (not (testBit old 7) && testBit val 7) $ runDmaIfTriggered bus 0
-        0xBF -> do
-            MV.write ioRegs 0xBF val
-            read32 bus 0x040000BC >>= writeIORef' dma1Src
-        0xCB -> do
-            MV.write ioRegs 0xCB val
-            read32 bus 0x040000C8 >>= writeIORef' dma2Src
         0xC7 -> do
             old <- MV.read ioRegs 0xC7
             MV.write ioRegs 0xC7 val
-            let isFifo = testBit val 7 && ((val `shiftR` 4) .&. 3) == 3
-            when isFifo $ do
+            let rising = not (testBit old 7) && testBit val 7
+                isFifo = testBit val 7 && ((val `shiftR` 4) .&. 3) == 3
+            when (rising && isFifo) $ do
                 read32 bus 0x040000BC >>= writeIORef' dma1Src
-                cnt <- readIORef fifoACount
-                when (cnt == 0) $ runFifoDma bus 1 0x040000A0
-            when (not (testBit old 7) && testBit val 7) $ runDmaIfTriggered bus 1
+                serviceFifoDrq bus 1
+            when rising $ runDmaIfTriggered bus 1
         0xD3 -> do
             old <- MV.read ioRegs 0xD3
             MV.write ioRegs 0xD3 val
-            let isFifo = testBit val 7 && ((val `shiftR` 4) .&. 3) == 3
-            when isFifo $ do
+            let rising = not (testBit old 7) && testBit val 7
+                isFifo = testBit val 7 && ((val `shiftR` 4) .&. 3) == 3
+            when (rising && isFifo) $ do
                 read32 bus 0x040000C8 >>= writeIORef' dma2Src
-                cnt <- readIORef fifoBCount
-                when (cnt == 0) $ runFifoDma bus 2 0x040000A4
-            when (not (testBit old 7) && testBit val 7) $ runDmaIfTriggered bus 2
+                serviceFifoDrq bus 2
+            when rising $ runDmaIfTriggered bus 2
         0xDF -> do
             old <- MV.read ioRegs 0xDF
             MV.write ioRegs 0xDF val
@@ -1058,7 +1053,9 @@ onTimerAudioOverflow bus@Bus{..} timerIdx = do
             | dst == 0x040000A4 = runFifoDma bus 2 dst
             | otherwise = pure ()
 
-        consumeFifo buf headRef cntRef latch dst = do
+        consumeFifo buf headRef cntRef latch histVec dst = do
+            prev <- readIORef latch
+            MV.unsafeWrite histVec 6 (fromIntegral prev / 128.0)
             cnt <- readIORef cntRef
             if cnt > 0
                 then do
@@ -1081,15 +1078,29 @@ onTimerAudioOverflow bus@Bus{..} timerIdx = do
                         writeIORef' cntRef (cnt2 - 1)
 
     when (timerA == timerIdx) $
-        consumeFifo fifoABuf fifoAHead fifoACount latchA 0x040000A0
+        consumeFifo fifoABuf fifoAHead fifoACount latchA dsHistA 0x040000A0
 
     when (timerB == timerIdx) $
-        consumeFifo fifoBBuf fifoBHead fifoBCount latchB 0x040000A4
+        consumeFifo fifoBBuf fifoBHead fifoBCount latchB dsHistB 0x040000A4
 
 
 
 
 
+
+serviceFifoDrq :: Bus -> Int -> IO ()
+serviceFifoDrq bus@Bus{..} ch
+    | ch == 1 = do
+        c1 <- readIORef fifoACount
+        when (c1 <= 16) $ runFifoDma bus 1 0x040000A0
+        c2 <- readIORef fifoACount
+        when (c2 <= 16) $ runFifoDma bus 1 0x040000A0
+    | ch == 2 = do
+        c1 <- readIORef fifoBCount
+        when (c1 <= 16) $ runFifoDma bus 2 0x040000A4
+        c2 <- readIORef fifoBCount
+        when (c2 <= 16) $ runFifoDma bus 2 0x040000A4
+    | otherwise = pure ()
 
 runFifoDma :: Bus -> Int -> Word32 -> IO ()
 runFifoDma bus@Bus{..} ch expectedDst
@@ -1106,25 +1117,31 @@ runFifoDma bus@Bus{..} ch expectedDst
             timing  = (ctrl `shiftR` 12) .&. 3
 
         when (enabled && timing == 3 && expectedDst == fifoDst && dst == fifoDst) $ do
-            rawSrc <- readIORef srcRef
-            let region = rawSrc `shiftR` 24
-                pastBuf = region == 0x03 && (rawSrc .&. 0x7FFF) >= 0x68C0
-            src <- if pastBuf && ch == 1
-                then read32 bus 0x040000BC
-                else pure rawSrc
-            let validSrc = not (pastBuf && ch == 2) && (region == 0x02 || region == 0x03
-                           || (region >= 0x08 && region <= 0x0D))
+            src <- readIORef srcRef
+            let region = src `shiftR` 24
+                validSrc = region == 0x02 || region == 0x03
+                           || (region >= 0x08 && region <= 0x0D)
             if not validSrc
-                then writeIORef' latchB 0
+                then pure ()
                 else do
                 v0 <- read32 bus src
                 v1 <- read32 bus (src + 4)
                 v2 <- read32 bus (src + 8)
                 v3 <- read32 bus (src + 12)
-                write32 bus fifoDst v0
-                write32 bus fifoDst v1
-                write32 bus fifoDst v2
-                write32 bus fifoDst v3
+                let isGbaPtr w = let r = w `shiftR` 24
+                                 in (r == 0x03 || r == 0x08 || r == 0x09) && (testBit w 0 || (w .&. 3) == 0)
+                    isPtrBlock = region == 0x03 && isGbaPtr v0 && isGbaPtr v1 && isGbaPtr v2 && isGbaPtr v3
+                if isPtrBlock
+                    then do
+                        write32 bus fifoDst 0
+                        write32 bus fifoDst 0
+                        write32 bus fifoDst 0
+                        write32 bus fifoDst 0
+                    else do
+                        write32 bus fifoDst v0
+                        write32 bus fifoDst v1
+                        write32 bus fifoDst v2
+                        write32 bus fifoDst v3
                 let srcAdj = (ctrl `shiftR` 7) .&. 3
                     nextSrc = case srcAdj of
                         1 -> src - 16
@@ -1326,10 +1343,14 @@ stepAudioMixer bus@Bus{..} cycles = do
                                         4 -> 0.75
                                         _ -> 0.0
                                 prevC3 <- MV.unsafeRead dsHistA 1
-                                let !smoothC3 = prevC3 + 0.55 * ((centered * volScale) - prevC3)
+                                let !smoothC3 = prevC3 + 0.35 * ((centered * volScale) - prevC3)
                                 MV.unsafeWrite dsHistA 1 smoothC3
                                 pure smoothC3
-                            else MV.unsafeWrite dsHistA 1 0 >> pure 0
+                            else do
+                                prevC3 <- MV.unsafeRead dsHistA 1
+                                let !smoothC3 = prevC3 * 0.85
+                                MV.unsafeWrite dsHistA 1 smoothC3
+                                pure smoothC3
 
                         let noiseStep x =
                                 let xorBit = (x `xor` (x `shiftR` 1)) .&. 1
@@ -1353,34 +1374,48 @@ stepAudioMixer bus@Bus{..} cycles = do
                                   then (if not (testBit lfsr' 0) then 1.0 else -1.0) * (vol4 / 15.0)
                                   else 0
 
-                        rawA <- readIORef latchA
-                        rawB <- readIORef latchB
-                        s1A  <- MV.unsafeRead dsHistA 4
-                        s2A  <- MV.unsafeRead dsHistA 5
-                        s1B  <- MV.unsafeRead dsHistB 4
-                        s2B  <- MV.unsafeRead dsHistB 5
-                        let !inA = fromIntegral rawA / 128.0 :: Double
-                            !inB = fromIntegral rawB / 128.0 :: Double
-                            !f1A = s1A + 0.52 * (inA - s1A)
-                            !la  = s2A + 0.52 * (f1A - s2A)
-                            !f1B = s1B + 0.52 * (inB - s1B)
-                            !lb  = s2B + 0.52 * (f1B - s2B)
+                        rawA  <- readIORef latchA
+                        rawB  <- readIORef latchB
+                        prevA <- MV.unsafeRead dsHistA 6
+                        prevB <- MV.unsafeRead dsHistB 6
+                        s1A   <- MV.unsafeRead dsHistA 4
+                        s2A   <- MV.unsafeRead dsHistA 5
+                        s1B   <- MV.unsafeRead dsHistB 4
+                        s2B   <- MV.unsafeRead dsHistB 5
+                        let tAIdx = if testBit sndCntH 10 then 1 else 0
+                            tBIdx = if testBit sndCntH 14 then 1 else 0
+                        curTA <- fromIntegral <$> read16 bus (0x04000100 + fromIntegral (tAIdx * 4)) :: IO Double
+                        relTA <- fromIntegral <$> MV.unsafeRead timersReload tAIdx :: IO Double
+                        curTB <- fromIntegral <$> read16 bus (0x04000100 + fromIntegral (tBIdx * 4)) :: IO Double
+                        relTB <- fromIntegral <$> MV.unsafeRead timersReload tBIdx :: IO Double
+                        let !spanA  = max 1.0 (65536.0 - relTA)
+                            !fracA  = max 0.0 (min 1.0 ((curTA - relTA) / spanA))
+                            !spanB  = max 1.0 (65536.0 - relTB)
+                            !fracB  = max 0.0 (min 1.0 ((curTB - relTB) / spanB))
+                            !currA  = fromIntegral rawA / 128.0 :: Double
+                            !currB  = fromIntegral rawB / 128.0 :: Double
+                            !inA    = prevA + fracA * (currA - prevA)
+                            !inB    = prevB + fracB * (currB - prevB)
+                            !f1A    = s1A + 0.52 * (inA - s1A)
+                            !la     = s2A + 0.52 * (f1A - s2A)
+                            !f1B    = s1B + 0.52 * (inB - s1B)
+                            !lb     = s2B + 0.52 * (f1B - s2B)
                         MV.unsafeWrite dsHistA 4 f1A
                         MV.unsafeWrite dsHistA 5 la
                         MV.unsafeWrite dsHistB 4 f1B
                         MV.unsafeWrite dsHistB 5 lb
 
                         let psgL = masterL * psgGain *
-                                ( (if testBit sndCntL 4 then c1 else 0)
-                                + (if testBit sndCntL 5 then c2 else 0)
-                                + (if testBit sndCntL 6 then c3 else 0)
-                                + (if testBit sndCntL 7 then c4 else 0) ) * 0.22
+                                ( (if testBit sndCntL 12 then c1 else 0)
+                                + (if testBit sndCntL 13 then c2 else 0)
+                                + (if testBit sndCntL 14 then c3 else 0)
+                                + (if testBit sndCntL 15 then c4 else 0) ) * 0.22
 
                             psgR = masterR * psgGain *
-                                ( (if testBit sndCntL 0 then c1 else 0)
-                                + (if testBit sndCntL 1 then c2 else 0)
-                                + (if testBit sndCntL 2 then c3 else 0)
-                                + (if testBit sndCntL 3 then c4 else 0) ) * 0.22
+                                ( (if testBit sndCntL 8 then c1 else 0)
+                                + (if testBit sndCntL 9 then c2 else 0)
+                                + (if testBit sndCntL 10 then c3 else 0)
+                                + (if testBit sndCntL 11 then c4 else 0) ) * 0.22
 
                             pcmA = if testBit sndCntH 2 then la * 0.85 else la * 0.425
                             pcmB = if testBit sndCntH 3 then lb * 0.85 else lb * 0.425
@@ -1444,8 +1479,8 @@ stepAudioMixer bus@Bus{..} cycles = do
                         MV.unsafeWrite dsHistB 2 fastR'
                         MV.unsafeWrite dsHistB 3 slowR'
 
-                        let !sL       = round (outL * 31000.0) :: Int16
-                            !sR       = round (outR * 31000.0) :: Int16
+                        let !sL       = realToFrac (outL * 0.92) :: Float
+                            !sR       = realToFrac (outR * 0.92) :: Float
 
                         if idx + 1 < 8192
                             then do

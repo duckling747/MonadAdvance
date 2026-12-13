@@ -1160,7 +1160,10 @@ executeSwi cpu bus pc instrLen num = do
         0x28 -> setReg cpu 15 nextPc
         0x29 -> setReg cpu 15 nextPc
         0x2A -> do
-            setReg cpu 0 0
+            dst <- getReg cpu 0
+            when (dst /= 0) $
+                forM_ [0 .. 35 :: Word32] $ \i ->
+                    write32 bus (dst + i * 4) (0x00000100 + i * 8)
             setReg cpu 15 nextPc
 
         -- BitUnPack
@@ -1249,6 +1252,9 @@ executeSwi cpu bus pc instrLen num = do
             src <- getReg cpu 0
             dst <- getReg cpu 1
             diff16Unfilter bus src dst
+            setReg cpu 15 nextPc
+
+        n | n >= 0x80 && n <= 0xA3 ->
             setReg cpu 15 nextPc
 
         _ -> do
@@ -1417,3 +1423,4 @@ huffDecompress bus src0 dst0 = do
     when (totalLen > 0) $ do
         w0 <- read32 bus dataStart
         go (dataStart + 4) 31 w0 rootAddr dst0 0 0 Nothing
+

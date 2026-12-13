@@ -9,7 +9,7 @@ import Data.Vector.Storable.Mutable qualified as SMV
 import Data.Word (Word16, Word32)
 import Data.Int (Int16, Int32)
 import Memory.Bus (writeScalarInt)
-import Memory.Bus (Bus (bg2RefX, bg2RefY, bg3RefX, bg3RefY, dma1Src, ppuFlushHook, renderedDot, busScalars), raiseIrqFlag, read8, read16, runVBlankDma, write16, runHBlankDma, read32)
+import Memory.Bus (Bus (bg2RefX, bg2RefY, bg3RefX, bg3RefY, ppuFlushHook, renderedDot, busScalars), raiseIrqFlag, read16, runVBlankDma, write16, runHBlankDma, read32)
 import PPU.Render (RenderBuffers, renderScanlineRange)
 import Data.IORef (modifyIORef', readIORef, writeIORef)
 import Control.Monad (when)
@@ -61,12 +61,6 @@ beginScanline cpu bus rbufs fb line = do
         writeIORef (bg2RefY bus) ((fromIntegral (r2y `shiftL` 4) :: Int32) `shiftR` 4)
         writeIORef (bg3RefX bus) ((fromIntegral (r3x `shiftL` 4) :: Int32) `shiftR` 4)
         writeIORef (bg3RefY bus) ((fromIntegral (r3y `shiftL` 4) :: Int32) `shiftR` 4)
-
-        ident <- read32 bus 0x03005f50
-        when (ident == 0x68736d53) $ do
-            cnt <- read8 bus 0x03005f54
-            let slot = if cnt > 0 && cnt <= 7 then fromIntegral (7 - cnt) else 0 :: Word32
-            writeIORef (dma1Src bus) (0x030062a0 + slot * 0xE0)
 
         runVBlankDma bus
         when (testBit st3 3) $ raiseIrqFlag bus 0

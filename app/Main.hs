@@ -47,7 +47,7 @@ runSdlEmulator savPath cart = do
     SDL.initialize [SDL.InitVideo, SDL.InitAudio]
     let desiredSpec = RawTypes.AudioSpec
             { RawTypes.audioSpecFreq     = 48000
-            , RawTypes.audioSpecFormat   = RawEnum.SDL_AUDIO_S16LSB
+            , RawTypes.audioSpecFormat   = RawEnum.SDL_AUDIO_F32LSB
             , RawTypes.audioSpecChannels = 2
             , RawTypes.audioSpecSilence  = 0
             , RawTypes.audioSpecSamples  = 512
@@ -189,21 +189,15 @@ runSdlEmulator savPath cart = do
                 then do
                     when (sampleCount > 0) $
                         SMV.unsafeWith (audioBuf bus) $ \ptr ->
-                            void $ RawAudio.queueAudio audioDev (castPtr ptr) (fromIntegral (sampleCount * 2))
+                            void $ RawAudio.queueAudio audioDev (castPtr ptr) (fromIntegral (sampleCount * 4))
                     -- Dynamic Rate Control (DRC): steer audio resampling ratio to lock 59.73 Hz GBA to 48 kHz DAC
-                    queuedNow <- RawAudio.getQueuedAudioSize audioDev
-                    let !errBytes = (8192 :: Int) - fromIntegral queuedNow
-                        !adj      = if abs errBytes < 2048 then 0 else max (-1) (min 1 (errBytes `div` 2048))
-                        !newRate  = fromIntegral (375 + adj) :: Word32
-                    writeIORef (audioRateNum bus) newRate
-
-                    let syncAudio = do
-                            queued <- RawAudio.getQueuedAudioSize audioDev
-                            when (queued > 16384) $ do
+                    writeIORef (audioRateNum bus) 375
+                    let syncLoop = do
+                            q <- RawAudio.getQueuedAudioSize audioDev
+                            when (q > 32768) $ do
                                 SDL.delay 1
-                                syncAudio
-                    syncAudio
-                    syncAudio
+                                syncLoop
+                    syncLoop
                 else do
                     frameEnd <- SDL.ticks
                     let elapsed = frameEnd - frameStart
@@ -225,7 +219,7 @@ runSdlEmulator savPath cart = do
                             let takeStall = min remaining stalls
                                 acc'      = acc + takeStall
                             writeScalarInt (busScalars bus) 11 (stalls - takeStall)
-                            if acc' >= 64
+                            if acc' >= 16
                                 then do
                                     _ <- stepTimers bus (fromIntegral acc')
                                     go (remaining - takeStall) 0
@@ -244,7 +238,7 @@ runSdlEmulator savPath cart = do
                                         else do
                                             let used = max 1 cycles
                                                 acc' = acc + used
-                                            if acc' >= 64
+                                            if acc' >= 16
                                                 then do
                                                     _ <- stepTimers bus (fromIntegral acc')
                                                     go (remaining - used) 0

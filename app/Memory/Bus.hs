@@ -1269,6 +1269,16 @@ stepAudioMixer bus@Bus{..} cycles = do
 
                     masterL = (fromIntegral ((sndCntL `shiftR` 4) .&. 0x7) + 1.0) / 8.0 :: Double
                     masterR = (fromIntegral (sndCntL .&. 0x7) + 1.0) / 8.0 :: Double
+                    tAIdx   = if testBit sndCntH 10 then 1 else 0
+                    tBIdx   = if testBit sndCntH 14 then 1 else 0
+                curTA <- fromIntegral <$> read16 bus (0x04000100 + fromIntegral (tAIdx * 4)) :: IO Double
+                relTA <- fromIntegral <$> MV.unsafeRead timersReload tAIdx :: IO Double
+                curTB <- fromIntegral <$> read16 bus (0x04000100 + fromIntegral (tBIdx * 4)) :: IO Double
+                relTB <- fromIntegral <$> MV.unsafeRead timersReload tBIdx :: IO Double
+                let !spanA  = max 1.0 (65536.0 - relTA)
+                    !fracA  = max 0.0 (min 1.0 ((curTA - relTA) / spanA))
+                    !spanB  = max 1.0 (65536.0 - relTB)
+                    !fracB  = max 0.0 (min 1.0 ((curTB - relTB) / spanB))
                 let genOneSample :: Int -> Word32 -> IO Int
                     genOneSample !idx 0 = pure idx
                     genOneSample !idx n = do
@@ -1347,17 +1357,7 @@ stepAudioMixer bus@Bus{..} cycles = do
                         s2A   <- MV.unsafeRead dsHistA 5
                         s1B   <- MV.unsafeRead dsHistB 4
                         s2B   <- MV.unsafeRead dsHistB 5
-                        let tAIdx = if testBit sndCntH 10 then 1 else 0
-                            tBIdx = if testBit sndCntH 14 then 1 else 0
-                        curTA <- fromIntegral <$> read16 bus (0x04000100 + fromIntegral (tAIdx * 4)) :: IO Double
-                        relTA <- fromIntegral <$> MV.unsafeRead timersReload tAIdx :: IO Double
-                        curTB <- fromIntegral <$> read16 bus (0x04000100 + fromIntegral (tBIdx * 4)) :: IO Double
-                        relTB <- fromIntegral <$> MV.unsafeRead timersReload tBIdx :: IO Double
-                        let !spanA  = max 1.0 (65536.0 - relTA)
-                            !fracA  = max 0.0 (min 1.0 ((curTA - relTA) / spanA))
-                            !spanB  = max 1.0 (65536.0 - relTB)
-                            !fracB  = max 0.0 (min 1.0 ((curTB - relTB) / spanB))
-                            !currA  = fromIntegral rawA / 128.0 :: Double
+                        let !currA  = fromIntegral rawA / 128.0 :: Double
                             !currB  = fromIntegral rawB / 128.0 :: Double
                             !inA    = prevA + fracA * (currA - prevA)
                             !inB    = prevB + fracB * (currB - prevB)

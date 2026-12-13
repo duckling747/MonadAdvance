@@ -78,33 +78,15 @@ data Bus = Bus
     , latchB        :: IORef Int8
     , dsHistA       :: IOVector Double
     , dsHistB       :: IOVector Double
-    , dsPosA        :: IORef Int
-    , dsPosB        :: IORef Int
     , xfeedBufL     :: IOVector Double
     , xfeedBufR     :: IOVector Double
     , xfeedIdx      :: IORef Int
-    , hlePos        :: IOVector Double
     , hleLastWav    :: IOVector Word32
     , hleLastPtr    :: IOVector Word32
-    , dsFracA       :: IORef Double
-    , dsFracB       :: IORef Double
-    , dcPrevInL     :: IORef Double
-    , dcPrevInR     :: IORef Double
-    , lpFilterL     :: IORef Double
-    , lpFilterR     :: IORef Double
-    , bassStateL    :: IORef Double
-    , bassStateR    :: IORef Double
-    , reverbBufL    :: IOVector Double
-    , reverbBufR    :: IOVector Double
-    , reverbIdx     :: IORef Int
     , audioBuf      :: SMV.IOVector Float
     , audioBufLen   :: IORef Int
     , audioCycleSub :: IORef Word32
     , audioRateNum  :: IORef Word32
-    , psgPhase1     :: IORef Double
-    , psgPhase2     :: IORef Double
-    , psgPhase3     :: IORef Double
-    , psgPhase4     :: IORef Double
     , psgLfsr       :: IORef Word16
     , psgEnv1       :: IORef Int32
     , psgEnv2       :: IORef Int32
@@ -206,33 +188,15 @@ newBus cart = do
     latchB        <- newIORef 0
     dsHistA       <- MV.replicate 8 0
     dsHistB       <- MV.replicate 8 0
-    dsPosA        <- newIORef 0
-    dsPosB        <- newIORef 0
     xfeedBufL     <- MV.replicate 32 0
     xfeedBufR     <- MV.replicate 32 0
     xfeedIdx      <- newIORef 0
-    hlePos        <- MV.replicate 12 0
     hleLastWav    <- MV.replicate 12 0
     hleLastPtr    <- MV.replicate 12 0
-    dsFracA       <- newIORef 0
-    dsFracB       <- newIORef 0
-    dcPrevInL     <- newIORef 0
-    dcPrevInR     <- newIORef 0
-    lpFilterL     <- newIORef 0
-    lpFilterR     <- newIORef 0
-    bassStateL    <- newIORef 0
-    bassStateR    <- newIORef 0
-    reverbBufL    <- MV.replicate 2400 0
-    reverbBufR    <- MV.replicate 2400 0
-    reverbIdx     <- newIORef 0
     audioBuf      <- SMV.replicate 8192 0
     audioBufLen   <- newIORef 0
     audioCycleSub <- newIORef 0
     audioRateNum  <- newIORef 375
-    psgPhase1     <- newIORef 0
-    psgPhase2     <- newIORef 0
-    psgPhase3     <- newIORef 0
-    psgPhase4     <- newIORef 0
     psgLfsr       <- newIORef 0x7FFF
     psgEnv1       <- newIORef 0
     psgEnv2       <- newIORef 0
@@ -566,7 +530,6 @@ write8 bus@Bus{..} addr val = case addr `shiftR` 24 of
                 writeIORef' psgLen4 (64 - fromIntegral (lo .&. 0x3F))
                 MV.unsafeWrite hleLastWav 2 0
                 writeScalarW64 busScalars 10 0x7FFF
-                writeIORef' psgPhase4 0
         off | off >= 0x90 && off <= 0x9F -> do
             s3L <- MV.read ioRegs 0x70
             let playBank  = if testBit s3L 6 then 1 else 0

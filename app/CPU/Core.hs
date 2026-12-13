@@ -629,6 +629,7 @@ executeInstruction cpu bus pc thumb instruction =
                     if thumb
                         then fromIntegral (raw .&. 0xFF)
                         else fromIntegral ((raw `shiftR` 16) .&. 0xFF)
+            writeIORef (lastBiosWord bus) 0xE3A02004
             executeSwi cpu bus pc (if thumb then 2 else 4) num
             pure True
 

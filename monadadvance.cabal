@@ -20,7 +20,7 @@ name:               monadadvance
 -- PVP summary:     +-+------- breaking API changes
 --                  | | +----- non-breaking API additions
 --                  | | | +--- code changes with no API change
-version:            1.0.0.5
+version:            1.0.0.6
 stability:          alpha
 
 -- A short (one-line) description of the package.

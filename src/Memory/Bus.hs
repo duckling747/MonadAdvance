@@ -375,10 +375,10 @@ read8 Bus{..} addr = case addr `shiftR` 24 of
                         let offset = fromIntegral (addr .&. 0x01FFFFFF)
                         in if offset < V.length rom
                             then pure (rom V.! offset)
-                            else do
-                                op <- (fromIntegral <$> readScalarW64 busScalars 20 :: IO Word32)
-                                let shiftAmt = fromIntegral (addr .&. 3) * 8
-                                pure (fromIntegral ((op `shiftR` shiftAmt) .&. 0xFF))
+                            else
+                                let hw = (addr `shiftR` 1) .&. 0xFFFF
+                                    shiftAmt = fromIntegral (addr .&. 1) * 8
+                                in pure (fromIntegral ((hw `shiftR` shiftAmt) .&. 0xFF))
     r | r == 0x0E || r == 0x0F ->
         if cartSensorType == SensorTilt && (addr == 0x0E008200 || addr == 0x0E008300 || addr == 0x0E008400 || addr == 0x0E008500)
             then case addr of
@@ -406,7 +406,10 @@ read8 Bus{..} addr = case addr `shiftR` 24 of
 read16 :: Bus -> Word32 -> IO Word16
 read16 bus@Bus{..} addr =
     let aligned = addr .&. complement 1
-    in case aligned `shiftR` 24 of
+    in case addr `shiftR` 24 of
+        r | r == 0x0E || r == 0x0F -> do
+            b <- fromIntegral <$> read8 bus addr :: IO Word16
+            pure (b .|. (b `shiftL` 8))
         0x02 -> rdVec16 ewram (fromIntegral (aligned .&. 0x3FFFF))
         0x03 -> rdVec16 iwram (fromIntegral (aligned .&. 0x7FFF))
         0x06 -> rdVec16 vram  (vramOffset aligned)
@@ -434,10 +437,7 @@ read16 bus@Bus{..} addr =
                         in if off + 1 < V.length rom
                             then pure (fromIntegral (V.unsafeIndex rom off)
                                    .|. (fromIntegral (V.unsafeIndex rom (off + 1)) `shiftL` 8))
-                            else do
-                                op <- (fromIntegral <$> readScalarW64 busScalars 20 :: IO Word32)
-                                let shiftAmt = fromIntegral (aligned .&. 2) * 8
-                                pure (fromIntegral ((op `shiftR` shiftAmt) .&. 0xFFFF))
+                            else pure (fromIntegral ((aligned `shiftR` 1) .&. 0xFFFF))
         _ -> do
             b0 <- fromIntegral <$> read8 bus aligned
             b1 <- fromIntegral <$> read8 bus (aligned + 1)
@@ -451,7 +451,10 @@ read16 bus@Bus{..} addr =
 read32 :: Bus -> Word32 -> IO Word32
 read32 bus@Bus{..} addr =
     let aligned = addr .&. complement 3
-    in case aligned `shiftR` 24 of
+    in case addr `shiftR` 24 of
+        r | r == 0x0E || r == 0x0F -> do
+            b <- fromIntegral <$> read8 bus addr :: IO Word32
+            pure (b .|. (b `shiftL` 8) .|. (b `shiftL` 16) .|. (b `shiftL` 24))
         0x02 -> rdVec32 ewram (fromIntegral (aligned .&. 0x3FFFF))
         0x03 -> rdVec32 iwram (fromIntegral (aligned .&. 0x7FFF))
         0x06 -> rdVec32 vram  (vramOffset aligned)
@@ -774,7 +777,10 @@ write8 bus@Bus{..} addr val = case addr `shiftR` 24 of
 write16 :: Bus -> Word32 -> Word16 -> IO ()
 write16 bus@Bus{..} addr val =
     let aligned = addr .&. complement 1
-    in case aligned `shiftR` 24 of
+    in case addr `shiftR` 24 of
+        r | r == 0x0E || r == 0x0F ->
+            let shiftAmt = fromIntegral (addr .&. 1) * 8
+            in write8 bus addr (fromIntegral ((val `shiftR` shiftAmt) .&. 0xFF))
         0x05 -> do
             flushPpuMidScanline bus
             let off = fromIntegral (aligned .&. 0x3FE)
@@ -871,12 +877,16 @@ write32 bus@Bus{..} addr val =
                 writeIORef' tailRef ((tl + 4) .&. 31)
                 writeIORef' cntRef (cnt + 4)
 
-    in case aligned of
-        0x040000A0 -> pushWord fifoABuf fifoATail fifoACount
-        0x040000A4 -> pushWord fifoBBuf fifoBTail fifoBCount
-        _ -> do
-            write16 bus aligned       (fromIntegral val)
-            write16 bus (aligned + 2) (fromIntegral (val `shiftR` 16))
+    in case addr `shiftR` 24 of
+        r | r == 0x0E || r == 0x0F ->
+            let shiftAmt = fromIntegral (addr .&. 3) * 8
+            in write8 bus addr (fromIntegral ((val `shiftR` shiftAmt) .&. 0xFF))
+        _ -> case aligned of
+            0x040000A0 -> pushWord fifoABuf fifoATail fifoACount
+            0x040000A4 -> pushWord fifoBBuf fifoBTail fifoBCount
+            _ -> do
+                write16 bus aligned       (fromIntegral val)
+                write16 bus (aligned + 2) (fromIntegral (val `shiftR` 16))
 
 
 write8Raw :: Bus -> Word32 -> Word8 -> IO ()

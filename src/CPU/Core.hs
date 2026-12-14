@@ -273,8 +273,10 @@ stepCPU cpu bus = do
                             bH <- read8 bus 0x03007FF9
                             write8 bus 0x03007FF8 (bL .|. activeL)
                             write8 bus 0x03007FF9 (bH .|. activeH)
+                            writeIORef (lastBiosWord bus) 0xE25EF004
                             triggerIRQ cpu
             pc <- getReg cpu 15
+            writeScalarW64 (busScalars bus) 21 (fromIntegral pc)
             flags <- MV.unsafeRead (cpsr cpu) 0
             let isThumb = testBit flags 5
                 stepBytes = if isThumb then 2 else 4 :: Word32
@@ -700,9 +702,12 @@ executeAlu
     -> IO Bool
 executeAlu cpu bus pc thumb op rd lhs rhs setFlags = do
     flags <- MV.unsafeRead (cpsr cpu) 0
-    evalOperand cpu bus pc thumb flags lhs
+    let regShiftPc = case rhs of
+            RegisterShiftedRegister _ _ _ | not thumb -> pc + 4
+            _ -> pc
+    evalOperand cpu bus regShiftPc thumb flags lhs
     a <- fromIntegral <$> readScalarW64 (busScalars bus) 16 :: IO Word32
-    evalOperand cpu bus pc thumb flags rhs
+    evalOperand cpu bus regShiftPc thumb flags rhs
     b <- fromIntegral <$> readScalarW64 (busScalars bus) 16 :: IO Word32
     scInt <- readScalarInt (busScalars bus) 17
     let !shiftCarry = scInt /= 0
@@ -710,13 +715,23 @@ executeAlu cpu bus pc thumb op rd lhs rhs setFlags = do
 
     if not hasRes
         then do
-            when setFlags (writeCPSR cpu nextFlags)
+            when setFlags $
+                if rd == 15 && not thumb
+                    then do
+                        let idx = bankIndex (parseMode flags)
+                        restored <- if idx /= 0
+                            then MV.unsafeRead (spsr cpu) idx
+                            else pure nextFlags
+                        writeCPSR cpu restored
+                    else writeCPSR cpu nextFlags
             setReg cpu 15 (pc + if thumb then 2 else 4)
         else if
             
             | rd == 15 -> do
                 newThumb <- if setFlags && not thumb
                     then do
+                        when (pc < 0x4000) $
+                            writeIORef (lastBiosWord bus) 0xE55EC002
                         let idx = bankIndex (parseMode flags)
                         restored <- if idx /= 0
                             then MV.unsafeRead (spsr cpu) idx
@@ -764,8 +779,8 @@ executeLoadStore cpu bus pc thumb load transferWidth baseReg dest
                     fromIntegral <$> read8 bus address
 
                 Halfword -> do
-                    raw <- read16 bus address
-                    pure (fromIntegral (if testBit address 0 then raw `rotateR` 8 else raw))
+                    raw <- fromIntegral <$> read16 bus address :: IO Word32
+                    pure (if testBit address 0 then raw `rotateR` 8 else raw)
 
                 Word -> do
                     raw <- read32 bus address

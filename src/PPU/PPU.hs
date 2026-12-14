@@ -9,7 +9,7 @@ import Data.Vector.Storable.Mutable qualified as SMV
 import Data.Word (Word16, Word32)
 import Data.Int (Int16, Int32)
 import Memory.Bus (readScalarInt, writeScalarInt)
-import Memory.Bus (Bus (bg2RefX, bg2RefY, bg3RefX, bg3RefY, ppuFlushHook, busScalars), raiseIrqFlag, read16, runVBlankDma, write16, runHBlankDma, read32)
+import Memory.Bus (Bus (bg2RefX, bg2RefY, bg3RefX, bg3RefY, lastBiosWord, ppuFlushHook, busScalars), raiseIrqFlag, read16, runVBlankDma, write16, runHBlankDma, read32)
 import PPU.Render (RenderBuffers, renderScanlineRange)
 import Data.IORef (modifyIORef', writeIORef)
 import Control.Monad (when)
@@ -23,6 +23,7 @@ deliverIrqs cpu bus = do
     when (testBit ime 0 && activeIrqs /= 0) $ do
         biosIf <- read16 bus 0x03007FF8
         write16 bus 0x03007FF8 (biosIf .|. activeIrqs)
+        writeIORef (lastBiosWord bus) 0xE25EF004
         triggerIRQ cpu
 
 beginScanline :: CPU -> Bus -> RenderBuffers -> SMV.IOVector Word32 -> Word16 -> IO ()

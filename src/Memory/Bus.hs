@@ -325,7 +325,8 @@ read8 :: Bus -> Word32 -> IO Word8
 read8 Bus{..} addr = case addr `shiftR` 24 of
     0x00 -> if addr < 0x4000
             then do
-                w <- if addr < 0x40 || (addr >= 0x100 && addr < 0x220)
+                curPc <- (fromIntegral <$> readScalarW64 busScalars 21 :: IO Word32)
+                w <- if curPc < 0x4000 || (addr >= 0x100 && addr < 0x220)
                         then do
                             let bw = readBiosWord (addr .&. complement 3)
                             writeIORef lastBiosWord bw
@@ -785,19 +786,10 @@ write16 bus@Bus{..} addr val =
             MV.unsafeWrite vram off       (fromIntegral val)
             MV.unsafeWrite vram (off + 1) (fromIntegral (val `shiftR` 8))
         0x07 -> do
-            dcLo   <- MV.unsafeRead ioRegs 0x00
-            dsLo   <- MV.unsafeRead ioRegs 0x04
-            vcount <- MV.unsafeRead ioRegs 0x06
-            let forcedBlank = testBit dcLo 7
-                hblankFree  = testBit dcLo 5
-                inHblank    = testBit dsLo 1
-                inVblank    = vcount >= 160
-                canWrite    = forcedBlank || hblankFree || inHblank || inVblank
-            when canWrite $ do
-                flushPpuMidScanline bus
-                let off = fromIntegral (aligned .&. 0x3FE)
-                MV.unsafeWrite oam off       (fromIntegral val)
-                MV.unsafeWrite oam (off + 1) (fromIntegral (val `shiftR` 8))
+            flushPpuMidScanline bus
+            let off = fromIntegral (aligned .&. 0x3FE)
+            MV.unsafeWrite oam off       (fromIntegral val)
+            MV.unsafeWrite oam (off + 1) (fromIntegral (val `shiftR` 8))
         r | r >= 0x08 && r <= 0x0D
             && (aligned == 0x080000C4 || aligned == 0x080000C6 || aligned == 0x080000C8) ->
                 writeGpio16 bus aligned val

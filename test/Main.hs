@@ -13,7 +13,9 @@ import Data.List (isSuffixOf, sort)
 import Data.Vector.Unboxed qualified as V
 import Data.Vector.Unboxed.Mutable qualified as MV
 import Data.Vector.Storable.Mutable qualified as SMV
-import Data.Word (Word16, Word32)
+import Data.Bits ((.&.), shiftR)
+import Data.Word (Word8, Word16, Word32)
+import Numeric (showHex)
 import Memory.Bus
     ( Bus(..)
     , halted
@@ -217,5 +219,101 @@ main = do
                 results <- mapM (\rom -> runHeadlessRom rom 120) gbas
                 unless (and results) exitFailure
 
+    hasFuzzDir <- doesDirectoryExist "test/roms/fuzzarm"
+    when hasFuzzDir $ do
+        fEntries <- sort <$> listDirectory "test/roms/fuzzarm"
+        let fuzzGbas = [ "test/roms/fuzzarm" </> f | f <- fEntries, ".gba" `isSuffixOf` f ]
+        unless (null fuzzGbas) $ do
+            fResults <- mapM (\rom -> runFuzzArmRom rom 180) fuzzGbas
+            unless (and fResults) exitFailure
+
     putStrLn "=== All tests passed ==="
     exitSuccess
+
+hex32 :: Word32 -> String
+hex32 w = let s = showHex w "" in replicate (8 - length s) '0' <> s
+
+runFuzzArmRom :: FilePath -> Int -> IO Bool
+runFuzzArmRom path frames = do
+    res <- loadCartridge path
+    case res of
+        Left err -> do
+            putStrLn ("FAIL [" <> path <> "]: " <> err)
+            pure False
+        Right cart -> do
+            bus   <- newBus cart
+            cpu   <- newCPU cart
+            fb    <- SMV.replicate (240 * 160) (0xFF000000 :: Word32)
+            rbufs <- newRenderBuffers
+
+            let runLine isDraw totalCycles = go totalCycles 0
+                  where
+                    go remaining acc
+                        | remaining <= 0 =
+                            when (acc > 0) $ void $ stepTimers bus (fromIntegral acc)
+                        | otherwise = do
+                            stalls <- readScalarInt (busScalars bus) 11
+                            if stalls > 0
+                                then do
+                                    let takeStall = min remaining stalls
+                                        acc'      = acc + takeStall
+                                    writeScalarInt (busScalars bus) 11 (stalls - takeStall)
+                                    if acc' >= 16
+                                        then do
+                                            _ <- stepTimers bus (fromIntegral acc')
+                                            go (remaining - takeStall) 0
+                                        else go (remaining - takeStall) acc'
+                                else do
+                                    isHalted <- readIORef (halted bus)
+                                    if isHalted
+                                        then void $ stepTimers bus (fromIntegral (acc + remaining))
+                                        else do
+                                            when isDraw $ writeScalarInt (busScalars bus) 13 (totalCycles - remaining)
+                                            stepCPU cpu bus
+                                            okInt <- readScalarInt (busScalars bus) 14
+                                            cycles <- readScalarInt (busScalars bus) 15
+                                            unless (okInt == 0) $ do
+                                                let used = max 1 cycles
+                                                    acc' = acc + used
+                                                if acc' >= 16
+                                                    then do
+                                                        _ <- stepTimers bus (fromIntegral acc')
+                                                        go (remaining - used) 0
+                                                    else go (remaining - used) acc'
+
+                stepFrame = do
+                    forM_ [0 .. 159 :: Word16] $ \ln -> do
+                        beginScanline cpu bus rbufs fb ln
+                        runLine True 1006
+                        enterHBlank cpu bus rbufs fb ln
+                        runLine False 226
+                    forM_ [160 .. 227 :: Word16] $ \ln -> do
+                        beginScanline cpu bus rbufs fb ln
+                        runLine False 960
+                        enterHBlank cpu bus rbufs fb ln
+                        runLine False 272
+
+            forM_ [1 .. frames] $ \_ -> stepFrame
+            marker <- read32 bus 0x02000000
+            if marker == 0
+                then do
+                    putStrLn ("PASS FUZZARM [" <> path <> "]: all 10,000 tests passed")
+                    pure True
+                else do
+                    bytes <- mapM (\off -> read8 bus (0x02000000 + off)) [0 .. 15]
+                    let ascii = map (toEnum . fromIntegral :: Word8 -> Char) bytes
+                    r0   <- read32 bus 0x02000010
+                    r1   <- read32 bus 0x02000014
+                    r2   <- read32 bus 0x02000018
+                    cIn  <- read32 bus 0x0200001C
+                    got3 <- read32 bus 0x02000020
+                    got4 <- read32 bus 0x02000024
+                    gotC <- read32 bus 0x0200002C
+                    exp3 <- read32 bus 0x02000030
+                    exp4 <- read32 bus 0x02000034
+                    expC <- read32 bus 0x0200003C
+                    putStrLn ("FAIL FUZZARM [" <> path <> "]: " <> show ascii)
+                    putStrLn ("  Inputs  : r0=" <> hex32 r0 <> " r1=" <> hex32 r1 <> " r2=" <> hex32 r2 <> " cpsr=" <> hex32 cIn)
+                    putStrLn ("  Got     : r3=" <> hex32 got3 <> " r4=" <> hex32 got4 <> " cpsr=" <> hex32 gotC)
+                    putStrLn ("  Expected: r3=" <> hex32 exp3 <> " r4=" <> hex32 exp4 <> " cpsr=" <> hex32 expC)
+                    pure False

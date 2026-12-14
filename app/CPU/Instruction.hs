@@ -85,6 +85,7 @@ data Instruction
         , registerList :: Word16
         , addressMode  :: AddressMode
         , writeBack    :: Bool
+        , userBank     :: Bool
         }
 
     -- Condition, signed byte offset, link.
@@ -103,8 +104,8 @@ data Instruction
     -- Use SPSR, destination register.
     | MRS Bool Int
 
-    -- Use SPSR, field mask, source register.
-    | MSR Bool Word32 Int
+    -- Use SPSR, field mask, source operand (Register or Immediate).
+    | MSR Bool Word32 Operand
 
     | SWI Word32
 

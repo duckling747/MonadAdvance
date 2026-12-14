@@ -241,6 +241,7 @@ newBus cart = do
     MV.write ioRegs 0x89  0x02 -- SOUNDBIAS default 0x0200
     MV.write ioRegs 0x130 0xFF
     MV.write ioRegs 0x131 0x03
+    MV.write ioRegs 0x300 0x01 -- POSTFLG: post-BIOS boot state
     solarLevel   <- newIORef 160
     solarCounter <- newIORef 0
     gyroSample   <- newIORef 0x06C0
@@ -461,7 +462,10 @@ read32 bus@Bus{..} addr =
                            .|. (fromIntegral (V.unsafeIndex rom (off + 1)) `shiftL` 8)
                            .|. (fromIntegral (V.unsafeIndex rom (off + 2)) `shiftL` 16)
                            .|. (fromIntegral (V.unsafeIndex rom (off + 3)) `shiftL` 24))
-                    else pure 0
+                    else
+                        let lo16 = (aligned `shiftR` 1) .&. 0xFFFF
+                            hi16 = ((aligned + 2) `shiftR` 1) .&. 0xFFFF
+                        in pure (lo16 .|. (hi16 `shiftL` 16))
         _ -> do
             b0 <- fromIntegral <$> read8 bus aligned
             b1 <- fromIntegral <$> read8 bus (aligned + 1)
@@ -546,12 +550,10 @@ write8 bus@Bus{..} addr val = case addr `shiftR` 24 of
                 writeIORef' fifoAHead 0
                 writeIORef' fifoATail 0
                 writeIORef' fifoACount 0
-                serviceFifoDrq bus 1
             when (testBit val 7) $ do
                 writeIORef' fifoBHead 0
                 writeIORef' fifoBTail 0
                 writeIORef' fifoBCount 0
-                serviceFifoDrq bus 2
         0x84 ->
             if not (testBit val 7)
                 then do
@@ -585,6 +587,10 @@ write8 bus@Bus{..} addr val = case addr `shiftR` 24 of
             old <- MV.read ioRegs 0xBB
             MV.write ioRegs 0xBB val
             when (not (testBit old 7) && testBit val 7) $ runDmaIfTriggered bus 0
+        off | off >= 0xBC && off <= 0xBF -> do
+            MV.write ioRegs (fromIntegral off) val
+            when (off == 0xBF) $
+                read32 bus 0x040000BC >>= writeIORef' dma1Src
         0xC7 -> do
             old <- MV.read ioRegs 0xC7
             MV.write ioRegs 0xC7 val
@@ -594,6 +600,10 @@ write8 bus@Bus{..} addr val = case addr `shiftR` 24 of
                 read32 bus 0x040000BC >>= writeIORef' dma1Src
                 serviceFifoDrq bus 1
             when rising $ runDmaIfTriggered bus 1
+        off | off >= 0xC8 && off <= 0xCB -> do
+            MV.write ioRegs (fromIntegral off) val
+            when (off == 0xCB) $
+                read32 bus 0x040000C8 >>= writeIORef' dma2Src
         0xD3 -> do
             old <- MV.read ioRegs 0xD3
             MV.write ioRegs 0xD3 val
@@ -1121,6 +1131,8 @@ runFifoDma bus@Bus{..} ch expectedDst
                         2 -> src
                         _ -> src + 16
                 writeIORef' srcRef nextSrc
+                when (not (testBit ctrl 9)) $
+                    write8Raw bus (base + 11) (fromIntegral ((ctrl `shiftR` 8) .&. 0x7F))
 
 
 

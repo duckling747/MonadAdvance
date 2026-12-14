@@ -32,7 +32,7 @@ import Data.Bits
     , countTrailingZeros
     )
 import Data.IORef (readIORef, writeIORef)
-import Data.Int (Int8, Int16, Int32)
+import Data.Int (Int8, Int16, Int32, Int64)
 import Cartridge (Cartridge)
 import Data.Vector.Mutable qualified as BV
 import Data.Vector.Unboxed.Mutable (IOVector)
@@ -427,7 +427,7 @@ estimateInstructionCycles instruction =
         LoadStore load _ _ _ _ _ _ _ ->
             if load then 3 else 2
 
-        BlockTransfer load _ mask _ _ ->
+        BlockTransfer load _ mask _ _ _ ->
             1 + popCount mask
                 + if load then 1 else 0
 
@@ -519,8 +519,8 @@ executeInstruction cpu bus pc thumb instruction =
             executeLoadStore cpu bus pc thumb
                 load transferWidth baseReg dest offsetOperand pre add wb
 
-        BlockTransfer load base mask mode wb ->
-            executeBlockTransfer cpu bus pc thumb load base mask mode wb
+        BlockTransfer load base mask mode wb sBit ->
+            executeBlockTransfer cpu bus pc thumb load base mask mode wb sBit
 
         Branch condition offset link -> do
             flags <- MV.unsafeRead (cpsr cpu) 0
@@ -610,8 +610,11 @@ executeInstruction cpu bus pc thumb instruction =
             setReg cpu 15 (pc + 4)
             pure True
 
-        MSR useSPSR mask rm -> do
-            value <- getReg cpu rm
+        MSR useSPSR mask srcOp -> do
+            value <- case srcOp of
+                Immediate v _ -> pure v
+                Register rm   -> getReg cpu rm
+                _             -> pure 0
             flags <- MV.unsafeRead (cpsr cpu) 0
             let mode    = parseMode flags
                 idx     = bankIndex mode
@@ -816,9 +819,27 @@ executeLoadStore cpu bus pc thumb load transferWidth baseReg dest
 
 executeBlockTransfer
     :: CPU -> Bus -> Word32 -> Bool
-    -> Bool -> Int -> Word16 -> AddressMode -> Bool
+    -> Bool -> Int -> Word16 -> AddressMode -> Bool -> Bool
     -> IO Bool
-executeBlockTransfer cpu bus pc thumb load baseReg regList mode writeBack = do
+executeBlockTransfer cpu bus pc thumb load baseReg regList mode writeBack sBit = do
+    flags <- MV.unsafeRead (cpsr cpu) 0
+    let curMode     = parseMode flags
+        hasPc       = testBit regList 15
+        useUserBank = sBit && not (load && hasPc)
+        restoreSpsr = sBit && load && hasPc
+
+        readUserBanked r
+            | r >= 8 && r <= 12 && curMode == ModeFIQ = MV.unsafeRead (bankUsr cpu) (r - 8)
+            | r == 13 && curMode /= ModeUser && curMode /= ModeSYS = MV.unsafeRead (bankUsr cpu) 5
+            | r == 14 && curMode /= ModeUser && curMode /= ModeSYS = MV.unsafeRead (bankUsr cpu) 6
+            | otherwise = readRegStore cpu pc r
+
+        writeUserBanked r val
+            | r >= 8 && r <= 12 && curMode == ModeFIQ = MV.unsafeWrite (bankUsr cpu) (r - 8) val
+            | r == 13 && curMode /= ModeUser && curMode /= ModeSYS = MV.unsafeWrite (bankUsr cpu) 5 val
+            | r == 14 && curMode /= ModeUser && curMode /= ModeSYS = MV.unsafeWrite (bankUsr cpu) 6 val
+            | otherwise = setReg cpu r val
+
     base <- getReg cpu baseReg
     let isEmpty   = regList == 0
         effMask   = if isEmpty then 0x8000 else regList
@@ -845,14 +866,28 @@ executeBlockTransfer cpu bus pc thumb load baseReg regList mode writeBack = do
                 then do
                     value <- read32 bus address
                     if reg == 15
-                        then setReg cpu 15
-                            (if thumb then value .&. complement 1
-                                      else value .&. complement 3)
-                        else setReg cpu reg value
+                        then do
+                            nextThumb <- if restoreSpsr && not thumb
+                                then do
+                                    let idx = bankIndex curMode
+                                    restored <- if idx /= 0
+                                        then MV.unsafeRead (spsr cpu) idx
+                                        else pure flags
+                                    writeCPSR cpu restored
+                                    pure (testBit restored 5)
+                                else pure thumb
+                            setReg cpu 15
+                                (if nextThumb then value .&. complement 1
+                                              else value .&. complement 3)
+                        else if useUserBank
+                            then writeUserBanked reg value
+                            else setReg cpu reg value
                 else do
                     value <- if reg == baseReg && writeBack && reg /= firstReg
                              then pure finalBase
-                             else readRegStore cpu pc reg
+                             else if useUserBank
+                                then readUserBanked reg
+                                else readRegStore cpu pc reg
                     write32 bus address value
             transfer (address + 4) (remMask .&. (remMask - 1))
 
@@ -1126,13 +1161,25 @@ executeSwi cpu bus pc instrLen num = do
         -- SoundDriverInit (0x1A) / SoundDriverMode (0x1B) / SoundDriverMain (0x1C) / SoundDriverVSync (0x1D) / SoundChannelClear (0x1E)
         0x1A -> do
             sa <- getReg cpu 0
-            write32 bus 0x03007FF0 sa
+            hleSoundDriverInit bus sa
             setReg cpu 15 nextPc
 
-        0x1B -> setReg cpu 15 nextPc
-        0x1C -> setReg cpu 15 nextPc
-        0x1D -> setReg cpu 15 nextPc
-        0x1E -> setReg cpu 15 nextPc
+        0x1B -> do
+            mode <- getReg cpu 0
+            hleSoundDriverMode bus mode
+            setReg cpu 15 nextPc
+
+        0x1C -> do
+            hleSoundDriverMain bus
+            setReg cpu 15 nextPc
+
+        0x1D -> do
+            hleSoundDriverVSync bus
+            setReg cpu 15 nextPc
+
+        0x1E -> do
+            hleSoundChannelClear bus
+            setReg cpu 15 nextPc
 
         -- SoundWhatever0..5 (0x20..0x24)
         0x20 -> setReg cpu 15 nextPc
@@ -1161,8 +1208,12 @@ executeSwi cpu bus pc instrLen num = do
             setReg cpu 15 nextPc
 
         -- SoundDriverVSyncOff (0x28) / SoundDriverVSyncOn (0x29) / SoundGetJumpList (0x2A)
-        0x28 -> setReg cpu 15 nextPc
-        0x29 -> setReg cpu 15 nextPc
+        0x28 -> do
+            hleSoundDriverVSyncOff bus
+            setReg cpu 15 nextPc
+        0x29 -> do
+            hleSoundDriverVSyncOn bus
+            setReg cpu 15 nextPc
         0x2A -> do
             dst <- getReg cpu 0
             when (dst /= 0) $
@@ -1428,3 +1479,249 @@ huffDecompress bus src0 dst0 = do
         w0 <- read32 bus dataStart
         go (dataStart + 4) 31 w0 rootAddr dst0 0 0 Nothing
 
+
+
+-- ============================================================================
+-- HLE GBA BIOS MusicPlayer2000 (M4A) Sound Driver (SWI 0x1A..0x1E, 0x28..0x29)
+-- ============================================================================
+
+pcmSamplesTable :: [Int]
+pcmSamplesTable = [96, 132, 176, 224, 264, 304, 352, 448, 528, 608, 672, 704]
+
+hleSoundDriverInit :: Bus -> Word32 -> IO ()
+hleSoundDriverInit bus sa = do
+    write32 bus 0x03007FF0 sa
+    forM_ [0, 4 .. 0x34C :: Word32] $ \off ->
+        write32 bus (sa + off) 0
+    write8  bus (sa + 0x06) 8
+    write8  bus (sa + 0x07) 15
+    write8  bus (sa + 0x0B) 1
+    write16 bus 0x04000084 0x008F
+    write16 bus 0x04000082 0x9A0E
+    write16 bus 0x04000088 0x0200
+    let pcmBuf = sa + 0x350
+    write32 bus 0x040000BC pcmBuf
+    write32 bus 0x040000C0 0x040000A0
+    write32 bus 0x040000C8 (pcmBuf + 0x630)
+    write32 bus 0x040000CC 0x040000A4
+    hleSoundDriverMode bus 0x00040000
+    write32 bus sa 0x68736D53
+
+hleSoundDriverMode :: Bus -> Word32 -> IO ()
+hleSoundDriverMode bus mode = do
+    sa <- read32 bus 0x03007FF0
+    when (sa /= 0) $ do
+        let reverb   = fromIntegral (mode .&. 0x7F) :: Word8
+            revOn    = testBit mode 7
+            maxCh    = fromIntegral ((mode `shiftR` 8) .&. 0x0F) :: Word8
+            mVol     = fromIntegral ((mode `shiftR` 12) .&. 0x0F) :: Word8
+            freqCode = fromIntegral ((mode `shiftR` 16) .&. 0x0F) :: Int
+            dacBits  = fromIntegral ((mode `shiftR` 20) .&. 0x0F) :: Word8
+        write8 bus (sa + 0x05) (if revOn then reverb .|. 0x80 else reverb)
+        when (maxCh > 0 && maxCh <= 12) $ write8 bus (sa + 0x06) maxCh
+        when (mVol > 0) $ write8 bus (sa + 0x07) mVol
+        when (dacBits > 0) $ do
+            bias <- read16 bus 0x04000088
+            let resBits = (fromIntegral (dacBits - 8) .&. 3) `shiftL` 14
+            write16 bus 0x04000088 ((bias .&. 0x3FFF) .|. resBits)
+        when (freqCode >= 1 && freqCode <= 12) $ do
+            let samplesPerVb = pcmSamplesTable !! (freqCode - 1)
+                dmaPeriod    = max 1 (0x630 `div` samplesPerVb)
+                pcmFreq      = (597275 * samplesPerVb + 5000) `div` 10000
+                divFreq      = (16777216 `div` max 1 pcmFreq + 1) `shiftR` 1
+                timerReload  = fromIntegral (65536 - divFreq) :: Word16
+            write8  bus (sa + 0x08) (fromIntegral freqCode)
+            write8  bus (sa + 0x0B) (fromIntegral dmaPeriod)
+            write32 bus (sa + 0x10) (fromIntegral samplesPerVb)
+            write32 bus (sa + 0x14) (fromIntegral pcmFreq)
+            write32 bus (sa + 0x18) (fromIntegral divFreq)
+            write16 bus 0x04000102 0x0000
+            write16 bus 0x04000100 timerReload
+            write16 bus 0x04000102 0x0080
+
+hleSoundDriverVSyncOff :: Bus -> IO ()
+hleSoundDriverVSyncOff bus = do
+    c1 <- read16 bus 0x040000C6
+    c2 <- read16 bus 0x040000D2
+    write16 bus 0x040000C6 (clearBit c1 15)
+    write16 bus 0x040000D2 (clearBit c2 15)
+
+hleSoundDriverVSyncOn :: Bus -> IO ()
+hleSoundDriverVSyncOn bus = do
+    sa <- read32 bus 0x03007FF0
+    when (sa /= 0) $ do
+        period <- read8 bus (sa + 0x0B)
+        write8 bus (sa + 0x04) (max 1 period)
+        hleSoundDriverVSync bus
+
+hleSoundDriverVSync :: Bus -> IO ()
+hleSoundDriverVSync bus = do
+    sa <- read32 bus 0x03007FF0
+    when (sa /= 0) $ do
+        ident <- read32 bus sa
+        when (ident == 0x68736D53) $ do
+            cnt    <- read8 bus (sa + 0x04)
+            period <- max 1 <$> read8 bus (sa + 0x0B)
+            let nextCnt = cnt + 1
+            if nextCnt < period
+                then write8 bus (sa + 0x04) nextCnt
+                else do
+                    write8 bus (sa + 0x04) 0
+                    let pcmBuf = sa + 0x350
+                    write16 bus 0x040000C6 0x0400
+                    write16 bus 0x040000D2 0x0400
+                    scH <- read16 bus 0x04000082
+                    write16 bus 0x04000082 (scH .|. 0x8800)
+                    write32 bus 0x040000BC pcmBuf
+                    write32 bus 0x040000C0 0x040000A0
+                    write16 bus 0x040000C4 4
+                    write16 bus 0x040000C6 0xB600
+                    write32 bus 0x040000C8 (pcmBuf + 0x630)
+                    write32 bus 0x040000CC 0x040000A4
+                    write16 bus 0x040000D0 4
+                    write16 bus 0x040000D2 0xB600
+
+hleSoundChannelClear :: Bus -> IO ()
+hleSoundChannelClear bus = do
+    sa <- read32 bus 0x03007FF0
+    when (sa /= 0) $ do
+        maxCh <- fromIntegral <$> read8 bus (sa + 0x06) :: IO Int
+        forM_ [0 .. min 11 (maxCh - 1)] $ \i -> do
+            let chAddr = sa + 0x50 + fromIntegral (i * 0x40)
+            write8 bus chAddr 0
+        let pcmBuf = sa + 0x350
+        forM_ [0, 4 .. 0xC5C :: Word32] $ \off ->
+            write32 bus (pcmBuf + off) 0
+
+hleSoundDriverMain :: Bus -> IO ()
+hleSoundDriverMain bus = do
+    sa <- read32 bus 0x03007FF0
+    when (sa /= 0) $ do
+        ident <- read32 bus sa
+        when (ident == 0x68736D53) $ do
+            write32 bus sa (ident + 1)
+            samplesPerVb <- fromIntegral <$> read32 bus (sa + 0x10) :: IO Int
+            pcmFreq      <- fromIntegral <$> read32 bus (sa + 0x14) :: IO Int
+            dmaCnt       <- fromIntegral <$> read8 bus (sa + 0x04) :: IO Int
+            maxCh        <- fromIntegral <$> read8 bus (sa + 0x06) :: IO Int
+            masterVol    <- fromIntegral <$> read8 bus (sa + 0x07) :: IO Int
+            revRaw       <- read8 bus (sa + 0x05)
+            let revAmt   = fromIntegral (revRaw .&. 0x7F) :: Int
+                bufOff   = fromIntegral (dmaCnt * samplesPerVb) :: Word32
+                rightDst = sa + 0x350 + bufOff
+                leftDst  = sa + 0x350 + 0x630 + bufOff
+
+            when (samplesPerVb > 0 && samplesPerVb <= 0x630) $ do
+                mixL <- MV.replicate samplesPerVb (0 :: Int32)
+                mixR <- MV.replicate samplesPerVb (0 :: Int32)
+
+                when (revAmt > 0) $
+                    forM_ [0 .. samplesPerVb - 1] $ \i -> do
+                        oldR <- fromIntegral <$> (fromIntegral <$> read8 bus (rightDst + fromIntegral i) :: IO Int8) :: IO Int32
+                        oldL <- fromIntegral <$> (fromIntegral <$> read8 bus (leftDst + fromIntegral i) :: IO Int8) :: IO Int32
+                        let avg = ((oldR + oldL) * fromIntegral revAmt) `shiftR` 8
+                        MV.unsafeWrite mixR i avg
+                        MV.unsafeWrite mixL i avg
+
+                forM_ [0 .. min 11 (maxCh - 1)] $ \chIdx -> do
+                    let ch = sa + 0x50 + fromIntegral (chIdx * 0x40)
+                    st <- read8 bus ch
+                    when ((st .&. 0xC7) /= 0) $ do
+                        chType  <- read8 bus (ch + 0x01)
+                        rVol    <- fromIntegral <$> read8 bus (ch + 0x02) :: IO Int
+                        lVol    <- fromIntegral <$> read8 bus (ch + 0x03) :: IO Int
+                        att     <- fromIntegral <$> read8 bus (ch + 0x04) :: IO Int
+                        dec     <- fromIntegral <$> read8 bus (ch + 0x05) :: IO Int
+                        sus     <- fromIntegral <$> read8 bus (ch + 0x06) :: IO Int
+                        rel     <- fromIntegral <$> read8 bus (ch + 0x07) :: IO Int
+                        envVol0 <- fromIntegral <$> read8 bus (ch + 0x09) :: IO Int
+                        wavAddr <- read32 bus (ch + 0x28)
+
+                        let (st1, envVol1)
+                                | testBit st 6 =
+                                    let v' = (envVol0 * rel) `shiftR` 8
+                                    in if v' <= 1 then (0, 0) else (st, v')
+                                | testBit st 7 =
+                                    let v' = min 255 (envVol0 + att)
+                                    in if v' >= 255
+                                        then ((st .&. complement 0x83) .|. 0x02, 255)
+                                        else ((st .&. complement 0x83) .|. 0x03, v')
+                                | (st .&. 0x03) == 0x02 =
+                                    let v' = (envVol0 * dec) `shiftR` 8
+                                    in if v' <= sus
+                                        then ((st .&. complement 0x03) .|. 0x01, sus)
+                                        else (st, v')
+                                | (st .&. 0x03) == 0x01 =
+                                    (st, envVol0)
+                                | otherwise =
+                                    let v' = (envVol0 * rel) `shiftR` 8
+                                    in if v' <= 1 then (0, 0) else (st, v')
+
+                        if st1 == 0 || wavAddr == 0
+                            then write8 bus ch 0
+                            else do
+                                let amp   = (envVol1 * (masterVol + 1)) `shiftR` 4
+                                    gainR = fromIntegral ((amp * rVol) `shiftR` 8) :: Int32
+                                    gainL = fromIntegral ((amp * lVol) `shiftR` 8) :: Int32
+                                write8 bus ch st1
+                                write8 bus (ch + 0x09) (fromIntegral envVol1)
+                                write8 bus (ch + 0x0A) (fromIntegral gainR)
+                                write8 bus (ch + 0x0B) (fromIntegral gainL)
+
+                                count0 <- read32 bus (ch + 0x1C)
+                                fw0    <- read32 bus (ch + 0x20)
+                                freq   <- read32 bus (ch + 0x24)
+                                curPtr <- read32 bus (ch + 0x2C)
+
+                                wavType   <- read8 bus wavAddr
+                                loopFlag  <- read8 bus (wavAddr + 0x03)
+                                loopStart <- read32 bus (wavAddr + 0x08)
+                                wavSize   <- read32 bus (wavAddr + 0x0C)
+                                let dataStart = wavAddr + 0x10
+                                    dataEnd   = dataStart + wavSize
+                                    isLooped  = testBit loopFlag 6 || testBit st1 4
+                                    fixedRate = testBit chType 3 || testBit wavType 3
+                                    fw :: Word32
+                                    fw
+                                        | fixedRate = 0x00800000
+                                        | pcmFreq > 0 =
+                                            fromIntegral (((fromIntegral freq :: Int64) `shiftL` 23) `div` fromIntegral pcmFreq)
+                                        | otherwise = fw0
+
+                                write32 bus (ch + 0x20) fw
+
+                                let initPtr = if curPtr < dataStart || curPtr >= dataEnd then dataStart else curPtr
+                                    loopTarget = dataStart + loopStart
+
+                                    mixLoop !i !ptr !cnt
+                                        | i >= samplesPerVb = pure (ptr, cnt, True)
+                                        | ptr >= dataEnd =
+                                            if isLooped && loopStart < wavSize
+                                                then mixLoop i loopTarget cnt
+                                                else pure (ptr, cnt, False)
+                                        | otherwise = do
+                                            rawS <- fromIntegral <$> (fromIntegral <$> read8 bus ptr :: IO Int8) :: IO Int32
+                                            curR <- MV.unsafeRead mixR i
+                                            curL <- MV.unsafeRead mixL i
+                                            MV.unsafeWrite mixR i (curR + ((rawS * gainR) `shiftR` 8))
+                                            MV.unsafeWrite mixL i (curL + ((rawS * gainL) `shiftR` 8))
+                                            let !nextCnt = cnt + fw
+                                                !adv     = nextCnt `shiftR` 23
+                                                !remCnt  = nextCnt .&. 0x007FFFFF
+                                            mixLoop (i + 1) (ptr + adv) remCnt
+
+                                (endPtr, endCnt, alive) <- mixLoop 0 initPtr (count0 .&. 0x007FFFFF)
+                                if alive
+                                    then do
+                                        write32 bus (ch + 0x1C) endCnt
+                                        write32 bus (ch + 0x2C) endPtr
+                                    else write8 bus ch 0
+
+                let clamp8 x = fromIntegral (max (-128) (min 127 x) :: Int32) :: Word8
+                forM_ [0 .. samplesPerVb - 1] $ \i -> do
+                    rVal <- MV.unsafeRead mixR i
+                    lVal <- MV.unsafeRead mixL i
+                    write8 bus (rightDst + fromIntegral i) (clamp8 rVal)
+                    write8 bus (leftDst  + fromIntegral i) (clamp8 lVal)
+
+            write32 bus sa ident

@@ -177,14 +177,14 @@ decodeThumb hw
                     else 0
             mask = baseMask .|. extraMask
             mode = if isPop then IncrementAfter else DecrementBefore
-        in BlockTransfer isPop 13 mask mode True
+        in BlockTransfer isPop 13 mask mode True False
 
     -- Multiple load/store.
     | (hw .&. 0xF000) == 0xC000 =
         let load = testBit hw 11
             rb = fromIntegral ((hw `shiftR` 8) .&. 0x7)
             mask = hw .&. 0x00FF
-        in BlockTransfer load rb mask IncrementAfter True
+        in BlockTransfer load rb mask IncrementAfter True False
 
     -- Conditional branch, SWI, or undefined condition encoding.
     | (hw .&. 0xF000) == 0xD000 =

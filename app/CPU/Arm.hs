@@ -118,7 +118,7 @@ decodeArm word
     | (word .&. 0x0F000000) == 0x0F000000 =
         SWI word
 
-    -- MSR: move a general-purpose register to CPSR/SPSR.
+    -- MSR (register): move a general-purpose register to CPSR/SPSR.
     | (word .&. 0x0FB0FFF0) == 0x0120F000 =
         let useSPSR = testBit word 22
             fields = (word `shiftR` 16) .&. 0xF
@@ -128,7 +128,21 @@ decodeArm word
                 .|. (if testBit fields 2 then 0x00FF0000 else 0)
                 .|. (if testBit fields 3 then 0xFF000000 else 0)
             rm = fromIntegral (word .&. 0xF)
-        in MSR useSPSR fieldMask rm
+        in MSR useSPSR fieldMask (Register rm)
+
+    -- MSR (immediate): move a rotated 8-bit immediate to CPSR/SPSR.
+    | (word .&. 0x0FB0F000) == 0x0320F000 =
+        let useSPSR = testBit word 22
+            fields = (word `shiftR` 16) .&. 0xF
+            fieldMask =
+                (if testBit fields 0 then 0x000000FF else 0)
+                .|. (if testBit fields 1 then 0x0000FF00 else 0)
+                .|. (if testBit fields 2 then 0x00FF0000 else 0)
+                .|. (if testBit fields 3 then 0xFF000000 else 0)
+            imm8 = word .&. 0xFF
+            rotate = fromIntegral ((word `shiftR` 8) .&. 0xF) * 2
+            value = rotateR imm8 rotate
+        in MSR useSPSR fieldMask (Immediate value Nothing)
 
     -- Single data transfer: LDR, STR, LDRB, STRB.
     | (word .&. 0x0C000000) == 0x04000000 =
@@ -158,6 +172,7 @@ decodeArm word
     | (word .&. 0x0E000000) == 0x08000000 =
         let pre = testBit word 24
             add = testBit word 23
+            sBit = testBit word 22
             writeBack = testBit word 21
             load = testBit word 20
             rn = fromIntegral ((word `shiftR` 16) .&. 0xF)
@@ -168,7 +183,7 @@ decodeArm word
                     (True, True)   -> IncrementBefore
                     (False, False) -> DecrementAfter
                     (True, False)  -> DecrementBefore
-        in BlockTransfer load rn regList mode writeBack
+        in BlockTransfer load rn regList mode writeBack sBit
 
     -- Data-processing instructions.
     | (word .&. 0x0C000000) == 0x00000000 =

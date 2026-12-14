@@ -5,7 +5,7 @@ module Main (main) where
 
 import Cartridge (Cartridge(..), SensorType(..), loadCartridge)
 import CPU.Core (newCPU, stepCPU)
-import Data.Bits ((.&.), (.|.), clearBit, setBit, shiftL, shiftR)
+import Data.Bits ((.&.), (.|.), clearBit, complement, setBit, shiftL, shiftR, testBit)
 import Data.ByteString.Unsafe (unsafePackCStringLen)
 import Foreign.Marshal.Alloc (mallocBytes, free)
 import Control.Monad (when, void)
@@ -17,7 +17,7 @@ import Foreign.Marshal.Utils (with)
 import Foreign.Storable (pokeElemOff)
 import Foreign.Ptr (Ptr, castPtr, nullFunPtr, nullPtr)
 import Memory.Bus (readScalarInt, writeScalarInt)
-import Memory.Bus (halted, Bus(..), loadSaveFile, newBus, writeSaveFile, stepTimers)
+import Memory.Bus (halted, Bus(..), loadSaveFile, newBus, raiseIrqFlag, writeSaveFile, stepTimers)
 import PPU.PPU (beginScanline, enterHBlank)
 import PPU.Render (newRenderBuffers)
 import SDL qualified
@@ -219,7 +219,7 @@ runSdlEmulator savPath cart = do
                             let takeStall = min remaining stalls
                                 acc'      = acc + takeStall
                             writeScalarInt (busScalars bus) 11 (stalls - takeStall)
-                            if acc' >= 64
+                            if acc' >= 16
                                 then do
                                     _ <- stepTimers bus (fromIntegral acc')
                                     go (remaining - takeStall) 0
@@ -238,7 +238,7 @@ runSdlEmulator savPath cart = do
                                         else do
                                             let used = max 1 cycles
                                                 acc' = acc + used
-                                            if acc' >= 64
+                                            if acc' >= 16
                                                 then do
                                                     _ <- stepTimers bus (fromIntegral acc')
                                                     go (remaining - used) 0
@@ -283,6 +283,18 @@ updateJoypad Bus{..} showGridRef events = do
         val = foldr (\(sc, bitIdx) acc -> if isDown sc then clearBit acc bitIdx else setBit acc bitIdx) (0x03FF :: Word16) keys
     MV.write ioRegs 0x130 (fromIntegral val :: Word8)
     MV.write ioRegs 0x131 (fromIntegral (val `div` 256) :: Word8)
+    keyCntLo <- fromIntegral <$> MV.read ioRegs 0x132 :: IO Word16
+    keyCntHi <- fromIntegral <$> MV.read ioRegs 0x133 :: IO Word16
+    let keyCnt  = keyCntLo .|. (keyCntHi `shiftL` 8)
+        irqEn   = testBit keyCnt 14
+        andMode = testBit keyCnt 15
+        selMask = keyCnt .&. 0x03FF
+        pressed = complement val .&. 0x03FF
+        matched = if andMode
+                    then selMask /= 0 && (pressed .&. selMask) == selMask
+                    else (pressed .&. selMask) /= 0
+    when (irqEn && matched) $
+        raiseIrqFlag Bus{..} 12
     when (elem SDL.ScancodeG pressedScancodes) $ do
         curGrid <- readIORef showGridRef
         writeIORef showGridRef (not curGrid)

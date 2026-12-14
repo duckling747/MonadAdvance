@@ -23,10 +23,10 @@ import qualified Data.Vector.Unboxed as UV
 
 
 data RenderBuffers = RenderBuffers
-    { rbBgColor   :: IOVector Word32
+    { rbBgColor   :: IOVector Word16
     , rbBgPrio    :: IOVector Int
     , rbBgPresent :: IOVector Bool
-    , rbObjColor  :: IOVector Word32
+    , rbObjColor  :: IOVector Word16
     , rbObjPrio   :: IOVector Int
     , rbObjSemi   :: IOVector Bool
     , rbObjWin    :: IOVector Bool
@@ -124,7 +124,7 @@ renderScanlineRange bus RenderBuffers{..} fb y xStart xEnd =
             then forM_ [xStart .. xEnd - 1] $ \x ->
                 SMV.write fb (rowBase + x) 0xFFFFFFFF
         else do
-            backdrop <- bgr555ToArgb <$> readPal16 bus 0
+            backdrop <- (.&. 0x7FFF) <$> readPal16 bus 0
 
             MV.set rbBgPresent False
             MV.set rbObjPrio 4
@@ -183,7 +183,7 @@ renderScanlineRange bus RenderBuffers{..} fb y xStart xEnd =
                                 | otherwise = do
                                     m <- MV.unsafeRead winMask x
                                     when (testBit m 2) $ do
-                                        c <- bgr555ToArgb <$> readVram16 bus ((y * 240 + x) * 2)
+                                        c <- (.&. 0x7FFF) <$> readVram16 bus ((y * 240 + x) * 2)
                                         pushBgPixel bgColor bgPrio bgPresent x c 0 2
                                     goM3 (x + 1)
                         in goM3 0
@@ -197,7 +197,7 @@ renderScanlineRange bus RenderBuffers{..} fb y xStart xEnd =
                                     m <- MV.unsafeRead winMask x
                                     when (testBit m 2) $ do
                                         idx <- fromIntegral <$> MV.unsafeRead (vram bus) (pageBase + y * 240 + x)
-                                        c <- bgr555ToArgb <$> readPal16 bus idx
+                                        c <- (.&. 0x7FFF) <$> readPal16 bus idx
                                         pushBgPixel bgColor bgPrio bgPresent x c 0 2
                                     goM4 (x + 1)
                         goM4 0
@@ -218,7 +218,7 @@ renderScanlineRange bus RenderBuffers{..} fb y xStart xEnd =
                                             tx = fromIntegral ((startX + fromIntegral pa * x32) `shiftR` 8) :: Int
                                             ty = fromIntegral ((startY + fromIntegral pc * x32) `shiftR` 8) :: Int
                                         when (tx >= 0 && tx < 160 && ty >= 0 && ty < 128) $ do
-                                            c <- bgr555ToArgb <$> readVram16 bus (pageBase + (ty * 160 + tx) * 2)
+                                            c <- (.&. 0x7FFF) <$> readVram16 bus (pageBase + (ty * 160 + tx) * 2)
                                             pushBgPixel bgColor bgPrio bgPresent x c 0 2
                                     goM5 (x + 1)
                         goM5 0
@@ -336,7 +336,7 @@ renderScanlineRange bus RenderBuffers{..} fb y xStart xEnd =
                                 applyFade (bldMode == 2) evy topC
                             | otherwise = topC
 
-                    SMV.unsafeWrite fb (rowBase + x) blended
+                    SMV.unsafeWrite fb (rowBase + x) (bgr555ToArgb blended)
                     goComp (x + 1)
             goComp xStart
 
@@ -358,10 +358,10 @@ renderScanlineRange bus RenderBuffers{..} fb y xStart xEnd =
 
 -- Store a BG candidate independently. No other BG can overwrite it.
 pushBgPixel
-    :: IOVector Word32
+    :: IOVector Word16
     -> IOVector Int
     -> IOVector Bool
-    -> Int -> Word32 -> Int -> Int -> IO ()
+    -> Int -> Word16 -> Int -> Int -> IO ()
 pushBgPixel bgColor bgPrio bgPresent x col prio layer = do
     let !i = layer * 240 + x
     MV.unsafeWrite bgColor i col
@@ -453,7 +453,7 @@ applyObjWindowMask bus dispcnt y mask objWin = do
     goOw 0
 
 renderRegularBgLine
-    :: Bus -> IOVector Word32 -> IOVector Int -> IOVector Bool
+    :: Bus -> IOVector Word16 -> IOVector Int -> IOVector Bool
     -> IOVector Word8 -> Int -> Int -> IO ()
 renderRegularBgLine bus bgColor bgPrio bgPresent winMask y bg = do
     cnt  <- readIo16 bus (0x08 + bg * 2)
@@ -523,13 +523,13 @@ renderRegularBgLine bus bgColor bgPrio bgPresent winMask y bg = do
                                 let nibble = if testBit px 0 then byte `shiftR` 4 else byte .&. 0xF
                                 pure (if nibble == 0 then 0 else palBank * 16 + fromIntegral nibble)
                         when (colorIdx /= 0) $ do
-                            argb <- bgr555ToArgb <$> readPal16 bus colorIdx
-                            pushBgPixel bgColor bgPrio bgPresent x argb prio bg
+                            bgr <- (.&. 0x7FFF) <$> readPal16 bus colorIdx
+                            pushBgPixel bgColor bgPrio bgPresent x bgr prio bg
                         goReg (x + 1) tileX entry
     goReg 0 (-1) 0
 
 renderAffineBgLine
-    :: Bus -> IOVector Word32 -> IOVector Int -> IOVector Bool
+    :: Bus -> IOVector Word16 -> IOVector Int -> IOVector Bool
     -> IOVector Word8 -> Int -> Int -> IO ()
 renderAffineBgLine bus bgColor bgPrio bgPresent winMask y bg = do
     cnt <- readIo16 bus (0x08 + bg * 2)
@@ -583,14 +583,14 @@ renderAffineBgLine bus bgColor bgPrio bgPresent winMask y bg = do
                         let pixAddr = (charBase + tileNum * 64 + inTileY * 8 + inTileX) .&. 0xFFFF
                         cIdx <- fromIntegral <$> MV.unsafeRead (vram bus) pixAddr
                         when (cIdx /= 0) $ do
-                            argb <- bgr555ToArgb <$> readPal16 bus cIdx
-                            pushBgPixel bgColor bgPrio bgPresent x argb prio bg
+                            bgr <- (.&. 0x7FFF) <$> readPal16 bus cIdx
+                            pushBgPixel bgColor bgPrio bgPresent x bgr prio bg
                 goAff (x + 1)
     goAff 0
 
 
 renderObjLine
-    :: Bus -> IOVector Word32 -> IOVector Int
+    :: Bus -> IOVector Word16 -> IOVector Int
     -> IOVector Bool -> IOVector Bool -> Word16 -> Int -> IO ()
 renderObjLine bus objColor objPrio objSemi objWin dispcnt y = do
     mos <- readIo16 bus 0x4C
@@ -712,8 +712,8 @@ renderObjLine bus objColor objPrio objSemi objWin dispcnt y = do
                                                     else do
                                                         curP <- MV.unsafeRead objPrio screenX
                                                         when (prio <= curP) $ do
-                                                            argb <- bgr555ToArgb <$> readPal16 bus cIdx
-                                                            MV.unsafeWrite objColor screenX argb
+                                                            bgr <- (.&. 0x7FFF) <$> readPal16 bus cIdx
+                                                            MV.unsafeWrite objColor screenX bgr
                                                             MV.unsafeWrite objPrio screenX prio
                                                             MV.unsafeWrite objSemi screenX (gfxMode == 1)
                                     goDx (dx + 1)
@@ -738,46 +738,36 @@ objDimensions shape size = case (shape, size) of
     (2, 3) -> (32, 64)
     _      -> (8, 8)
 
-applyAlpha :: Int -> Int -> Word32 -> Word32 -> Word32
+applyAlpha :: Int -> Int -> Word16 -> Word16 -> Word16
 applyAlpha eva evb top bot =
-    let channel shift =
-            fromIntegral ((top `shiftR` shift) .&. 0xFF) :: Int
+    let r1 = fromIntegral (top .&. 0x1F) :: Int
+        g1 = fromIntegral ((top `shiftR` 5) .&. 0x1F) :: Int
+        b1 = fromIntegral ((top `shiftR` 10) .&. 0x1F) :: Int
 
-        botChannel shift =
-            fromIntegral ((bot `shiftR` shift) .&. 0xFF) :: Int
+        r2 = fromIntegral (bot .&. 0x1F) :: Int
+        g2 = fromIntegral ((bot `shiftR` 5) .&. 0x1F) :: Int
+        b2 = fromIntegral ((bot `shiftR` 10) .&. 0x1F) :: Int
 
         blend c1 c2 = min 31 ((c1 * eva + c2 * evb) `shiftR` 4)
 
-        to8 c = (c `shiftL` 3) .|. (c `shiftR` 2)
+        r = fromIntegral (blend r1 r2) :: Word16
+        g = fromIntegral (blend g1 g2) :: Word16
+        b = fromIntegral (blend b1 b2) :: Word16
+    in r .|. (g `shiftL` 5) .|. (b `shiftL` 10)
 
-        r = to8 (blend (channel 16 `shiftR` 3) (botChannel 16 `shiftR` 3))
-        g = to8 (blend (channel 8 `shiftR` 3) (botChannel 8 `shiftR` 3))
-        b = to8 (blend (channel 0 `shiftR` 3) (botChannel 0 `shiftR` 3))
-
-    in 0xFF000000
-       .|. (fromIntegral r `shiftL` 16)
-       .|. (fromIntegral g `shiftL` 8)
-       .|. fromIntegral b
-
-applyFade :: Bool -> Int -> Word32 -> Word32
-applyFade toWhite evy argb =
-    let channel shift =
-            fromIntegral ((argb `shiftR` shift) .&. 0xFF) `shiftR` 3 :: Int
+applyFade :: Bool -> Int -> Word16 -> Word16
+applyFade toWhite evy bgr =
+    let r0 = fromIntegral (bgr .&. 0x1F) :: Int
+        g0 = fromIntegral ((bgr `shiftR` 5) .&. 0x1F) :: Int
+        b0 = fromIntegral ((bgr `shiftR` 10) .&. 0x1F) :: Int
 
         fade c =
-            if toWhite
-                then c + (((31 - c) * evy) `shiftR` 4)
-                else c - ((c * evy) `shiftR` 4)
+            let v = if toWhite
+                    then c + (((31 - c) * evy) `shiftR` 4)
+                    else c - ((c * evy) `shiftR` 4)
+            in max 0 (min 31 v)
 
-        to8 c =
-            let v = max 0 (min 31 c)
-            in (v `shiftL` 3) .|. (v `shiftR` 2)
-
-        r = to8 (fade (channel 16))
-        g = to8 (fade (channel 8))
-        b = to8 (fade (channel 0))
-
-    in 0xFF000000
-       .|. (fromIntegral r `shiftL` 16)
-       .|. (fromIntegral g `shiftL` 8)
-       .|. fromIntegral b
+        r = fromIntegral (fade r0) :: Word16
+        g = fromIntegral (fade g0) :: Word16
+        b = fromIntegral (fade b0) :: Word16
+    in r .|. (g `shiftL` 5) .|. (b `shiftL` 10)

@@ -9,11 +9,11 @@ import CPU.Core (CPU(..), getReg, newCPU, setReg, stepCPU)
 import CPU.Instruction (ShiftType(..))
 import Data.Bits ((.&.))
 import Data.IORef (readIORef)
-import Data.List (isSuffixOf, sort)
+import Data.List (isInfixOf, isSuffixOf, sort)
 import Data.Vector.Unboxed qualified as V
 import Data.Vector.Unboxed.Mutable qualified as MV
 import Data.Vector.Storable.Mutable qualified as SMV
-import Data.Bits ((.&.), shiftR)
+import Data.Bits ((.|.), shiftL)
 import Data.Word (Word8, Word16, Word32)
 import Numeric (showHex)
 import Memory.Bus
@@ -31,6 +31,7 @@ import Memory.Bus
 import PPU.PPU (beginScanline, enterHBlank)
 import PPU.Render (newRenderBuffers)
 import System.Directory (doesDirectoryExist, listDirectory)
+import System.Environment (lookupEnv)
 import System.Exit (exitFailure, exitSuccess)
 import System.FilePath ((</>))
 
@@ -227,6 +228,15 @@ main = do
             fResults <- mapM (\rom -> runFuzzArmRom rom 180) fuzzGbas
             unless (and fResults) exitFailure
 
+    runNbaEnv <- lookupEnv "RUN_NBA_TESTS"
+    hasNbaDir <- doesDirectoryExist "test/roms/nba"
+    when (runNbaEnv == Just "1" && hasNbaDir) $ do
+        nEntries <- sort <$> listDirectory "test/roms/nba"
+        let nbaGbas = [ "test/roms/nba" </> f | f <- nEntries, ".gba" `isSuffixOf` f ]
+        unless (null nbaGbas) $ do
+            nResults <- mapM (\rom -> runNbaRom rom 180) nbaGbas
+            unless (and nResults) exitFailure
+
     putStrLn "=== All tests passed ==="
     exitSuccess
 
@@ -316,4 +326,91 @@ runFuzzArmRom path frames = do
                     putStrLn ("  Inputs  : r0=" <> hex32 r0 <> " r1=" <> hex32 r1 <> " r2=" <> hex32 r2 <> " cpsr=" <> hex32 cIn)
                     putStrLn ("  Got     : r3=" <> hex32 got3 <> " r4=" <> hex32 got4 <> " cpsr=" <> hex32 gotC)
                     putStrLn ("  Expected: r3=" <> hex32 exp3 <> " r4=" <> hex32 exp4 <> " cpsr=" <> hex32 expC)
+                    pure False
+
+runNbaRom :: FilePath -> Int -> IO Bool
+runNbaRom path frames = do
+    res <- loadCartridge path
+    case res of
+        Left err -> do
+            putStrLn ("FAIL [" <> path <> "]: " <> err)
+            pure False
+        Right cart -> do
+            bus   <- newBus cart
+            cpu   <- newCPU cart
+            fb    <- SMV.replicate (240 * 160) (0xFF000000 :: Word32)
+            rbufs <- newRenderBuffers
+
+            let runLine isDraw totalCycles = go totalCycles 0
+                  where
+                    go remaining acc
+                        | remaining <= 0 =
+                            when (acc > 0) $ void $ stepTimers bus (fromIntegral acc)
+                        | otherwise = do
+                            stalls <- readScalarInt (busScalars bus) 11
+                            if stalls > 0
+                                then do
+                                    let takeStall = min remaining stalls
+                                        acc'      = acc + takeStall
+                                    writeScalarInt (busScalars bus) 11 (stalls - takeStall)
+                                    if acc' >= 16
+                                        then do
+                                            _ <- stepTimers bus (fromIntegral acc')
+                                            go (remaining - takeStall) 0
+                                        else go (remaining - takeStall) acc'
+                                else do
+                                    isHalted <- readIORef (halted bus)
+                                    if isHalted
+                                        then void $ stepTimers bus (fromIntegral (acc + remaining))
+                                        else do
+                                            when isDraw $ writeScalarInt (busScalars bus) 13 (totalCycles - remaining)
+                                            stepCPU cpu bus
+                                            okInt <- readScalarInt (busScalars bus) 14
+                                            cycles <- readScalarInt (busScalars bus) 15
+                                            unless (okInt == 0) $ do
+                                                let used = max 1 cycles
+                                                    acc' = acc + used
+                                                if acc' >= 16
+                                                    then do
+                                                        _ <- stepTimers bus (fromIntegral acc')
+                                                        go (remaining - used) 0
+                                                    else go (remaining - used) acc'
+
+                stepFrame = do
+                    forM_ [0 .. 159 :: Word16] $ \ln -> do
+                        beginScanline cpu bus rbufs fb ln
+                        runLine True 1006
+                        enterHBlank cpu bus rbufs fb ln
+                        runLine False 226
+                    forM_ [160 .. 227 :: Word16] $ \ln -> do
+                        beginScanline cpu bus rbufs fb ln
+                        runLine False 960
+                        enterHBlank cpu bus rbufs fb ln
+                        runLine False 272
+
+            forM_ [1 .. frames] $ \f -> do
+                when (f == 10) $ do
+                    MV.write (ioRegs bus) 0x130 0xFE
+                    MV.write (ioRegs bus) 0x131 0x03
+                when (f == 12) $ do
+                    MV.write (ioRegs bus) 0x130 0xFF
+                    MV.write (ioRegs bus) 0x131 0x03
+                stepFrame
+            let readRow r = mapM (\c -> do
+                    lo <- fromIntegral <$> read8 bus (0x06002000 + (r * 32 + c) * 2) :: IO Word16
+                    hi <- fromIntegral <$> read8 bus (0x06002000 + (r * 32 + c) * 2 + 1) :: IO Word16
+                    let ch = (lo .|. (hi `shiftL` 8)) .&. 0x3FF
+                    pure (if ch >= 32 && ch < 127 then toEnum (fromIntegral ch) else ' ')
+                    ) [0 .. 29]
+            rows <- mapM readRow [0 .. 19]
+            let consoleTxt = unlines rows
+            if "congratulations!" `isInfixOf` consoleTxt
+                then do
+                    putStrLn ("PASS NBA [" <> path <> "]: congratulations!")
+                    pure True
+                else do
+                    putStrLn ("FAIL NBA [" <> path <> "]:")
+                    forM_ rows $ \row ->
+                        let trimmed = reverse (dropWhile (== ' ') (reverse row))
+                        in unless (null trimmed) $ putStrLn ("    " <> trimmed)
                     pure False

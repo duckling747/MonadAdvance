@@ -1,4 +1,4 @@
-{-# LANGUAGE OverloadedStrings, RecordWildCards #-}
+{-# LANGUAGE OverloadedStrings, RecordWildCards, BangPatterns, UnboxedTuples #-}
 
 module Main (main) where
 
@@ -11,6 +11,7 @@ import Foreign.Marshal.Alloc (mallocBytes, free)
 import Control.Monad (when, void)
 import Data.IORef (IORef, newIORef, readIORef, writeIORef)
 import Data.Vector.Storable.Mutable qualified as SMV
+import Data.Vector.Unboxed qualified as UV
 import Data.Vector.Unboxed.Mutable qualified as MV
 import Data.Word (Word8, Word16, Word32)
 import Foreign.Marshal.Utils (with)
@@ -25,6 +26,17 @@ import SDL.Raw.Audio qualified as RawAudio
 import SDL.Raw.Enum qualified as RawEnum
 import SDL.Raw.Types qualified as RawTypes
 import System.Environment (getArgs)
+
+{-# NOINLINE sqrtLut #-}
+sqrtLut :: UV.Vector Word32
+sqrtLut = UV.generate 65026 (\i -> round (sqrt (fromIntegral i :: Double)))
+
+joypadKeys :: [(SDL.Scancode, Int)]
+joypadKeys =
+    [ (SDL.ScancodeZ, 0), (SDL.ScancodeX, 1), (SDL.ScancodeBackspace, 2), (SDL.ScancodeReturn, 3)
+    , (SDL.ScancodeRight, 4), (SDL.ScancodeLeft, 5), (SDL.ScancodeUp, 6), (SDL.ScancodeDown, 7)
+    , (SDL.ScancodeS, 8), (SDL.ScancodeA, 9)
+    ]
 
 main :: IO ()
 main = do
@@ -162,13 +174,13 @@ runSdlEmulator savPath cart = do
                                         !p2G = fromIntegral ((prev2 `shiftR` 8)  .&. 0xFF) :: Int
                                         !p2B = fromIntegral (prev2 .&. 0xFF) :: Int
                                         !diff = abs (cR - p1R) + abs (cG - p1G) + abs (cB - p1B)
-                                        (!w0, !w1, !w2)
-                                            | isPanning = (0.875 :: Double, 0.125 :: Double, 0.0 :: Double)
-                                            | diff > 180 = (0.5, 0.5, 0.0)
-                                            | otherwise = (0.375, 0.4375, 0.1875)
-                                        !oR = round (sqrt (fromIntegral (cR * cR) * w0 + fromIntegral (p1R * p1R) * w1 + fromIntegral (p2R * p2R) * w2)) :: Word32
-                                        !oG = round (sqrt (fromIntegral (cG * cG) * w0 + fromIntegral (p1G * p1G) * w1 + fromIntegral (p2G * p2G) * w2)) :: Word32
-                                        !oB = round (sqrt (fromIntegral (cB * cB) * w0 + fromIntegral (p1B * p1B) * w1 + fromIntegral (p2B * p2B) * w2)) :: Word32
+                                        !(# w0, w1, w2 #)
+                                            | isPanning  = (# 14, 2, 0 #)
+                                            | diff > 180 = (# 8, 8, 0 #)
+                                            | otherwise  = (# 6, 7, 3 #)
+                                        !oR = UV.unsafeIndex sqrtLut (((cR * cR * w0 + p1R * p1R * w1 + p2R * p2R * w2) + 8) `shiftR` 4)
+                                        !oG = UV.unsafeIndex sqrtLut (((cG * cG * w0 + p1G * p1G * w1 + p2G * p2G * w2) + 8) `shiftR` 4)
+                                        !oB = UV.unsafeIndex sqrtLut (((cB * cB * w0 + p1B * p1B * w1 + p2B * p2B * w2) + 8) `shiftR` 4)
                                     in 0xFF000000 .|. (oR `shiftL` 16) .|. (oG `shiftL` 8) .|. oB
                         pokeElemOff (castPtr fbBytesPtr :: Ptr Word32) idx outPx
                         perceptualBlend (idx + 1)
@@ -225,7 +237,7 @@ runSdlEmulator savPath cart = do
                                     go (remaining - takeStall) 0
                                 else go (remaining - takeStall) acc'
                         else do
-                            isHalted <- readIORef (halted bus)
+                            isHalted <- (/= 0) <$> readScalarInt (busScalars bus) 27
                             if isHalted
                                 then void $ stepTimers bus (fromIntegral (acc + remaining))
                                 else do
@@ -268,19 +280,7 @@ updateJoypad Bus{..} showGridRef events = do
             , SDL.keyboardEventKeyMotion ke == SDL.Pressed
             ]
         isDown sc = keyState sc || elem sc pressedScancodes
-        keys =
-            [ (SDL.ScancodeZ,         0) -- A
-            , (SDL.ScancodeX,         1) -- B
-            , (SDL.ScancodeBackspace, 2) -- Select
-            , (SDL.ScancodeReturn,    3) -- Start
-            , (SDL.ScancodeRight,     4) -- Right
-            , (SDL.ScancodeLeft,      5) -- Left
-            , (SDL.ScancodeUp,        6) -- Up
-            , (SDL.ScancodeDown,      7) -- Down
-            , (SDL.ScancodeS,         8) -- R
-            , (SDL.ScancodeA,         9) -- L
-            ]
-        val = foldr (\(sc, bitIdx) acc -> if isDown sc then clearBit acc bitIdx else setBit acc bitIdx) (0x03FF :: Word16) keys
+        val = foldr (\(sc, bitIdx) acc -> if isDown sc then clearBit acc bitIdx else setBit acc bitIdx) (0x03FF :: Word16) joypadKeys
     MV.write ioRegs 0x130 (fromIntegral val :: Word8)
     MV.write ioRegs 0x131 (fromIntegral (val `div` 256) :: Word8)
     keyCntLo <- fromIntegral <$> MV.read ioRegs 0x132 :: IO Word16

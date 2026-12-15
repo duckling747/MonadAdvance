@@ -1,4 +1,4 @@
-{-# LANGUAGE StrictData, UnboxedTuples, BangPatterns #-}
+{-# LANGUAGE StrictData, UnboxedTuples, BangPatterns, MagicHash #-}
 
 module CPU.ALU
     ( barrelShiftImm
@@ -22,6 +22,7 @@ import Data.Int (Int32)
 import Data.Word (Word32, Word64)
 
 -- | Immediate barrel shift. Returns the result and carry-out.
+{-# INLINE barrelShiftImm #-}
 barrelShiftImm :: ShiftType -> Word32 -> Int -> Bool -> (# Word32, Bool #)
 barrelShiftImm stype val amt oldC =
     case stype of
@@ -53,6 +54,7 @@ barrelShiftImm stype val amt oldC =
 
 -- | Evaluate an ALU operation.
 -- Returns the optional result and the updated CPSR.
+{-# INLINE evalAlu #-}
 evalAlu :: AluOp -> Word32 -> Word32 -> Bool -> Word32 -> (# Bool, Word32, Word32 #)
 evalAlu op a b shiftC cpsr =
     case op of
@@ -102,6 +104,7 @@ evalAlu op a b shiftC cpsr =
     subWithFlags x y cin =
         addWithFlags x (complement y) cin
 
+{-# INLINE updateFlags #-}
 updateFlags :: Word32 -> Bool -> Bool -> Bool -> Bool -> Word32
 updateFlags base n z c v =
     setFlag 31 n

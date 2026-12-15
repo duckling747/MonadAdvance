@@ -8,8 +8,13 @@ module Cartridge
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BS8
-import Data.Vector.Unboxed (Vector)
-import Data.Vector.Unboxed qualified as V
+import Control.Monad.ST (runST)
+import Data.Array.Byte (ByteArray(..))
+import Data.ByteString.Internal (toForeignPtr)
+import Data.Primitive.ByteArray (copyPtrToMutableByteArray, newByteArray, unsafeFreezeByteArray)
+import Foreign.ForeignPtr (withForeignPtr)
+import Foreign.Ptr (Ptr, plusPtr)
+import System.IO.Unsafe (unsafePerformIO)
 import Data.Word (Word8)
 import System.IO.MMap (mmapFileByteString)
 
@@ -34,7 +39,7 @@ data Cartridge = Cartridge
     , gameCode   :: String
     , saveType   :: SaveType
     , sensorType :: SensorType
-    , romData    :: Vector Word8
+    , romData    :: {-# UNPACK #-} !ByteArray
     } deriving (Show)
 
 detectSaveType :: ByteString -> SaveType
@@ -68,7 +73,12 @@ parseCartridge raw
             , gameCode   = code
             , saveType   = detectSaveType raw
             , sensorType = detectSensorType code
-            , romData    = V.generate (BS.length raw) (BS.index raw)
+            , romData    = unsafePerformIO $ do
+                let (fp, off, len) = toForeignPtr raw
+                withForeignPtr fp $ \ptr -> pure $ runST $ do
+                    mba <- newByteArray len
+                    copyPtrToMutableByteArray mba 0 (ptr `plusPtr` off :: Ptr Word8) len
+                    unsafeFreezeByteArray mba
             }
   where
     readAscii :: Int -> Int -> String

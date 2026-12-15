@@ -38,10 +38,10 @@ data ShiftType
 -- ShiftedRegister: register shifted by an immediate amount.
 -- RegisterShiftedRegister: register shifted by another register's low byte.
 data Operand
-    = Immediate Word32 (Maybe Bool)
-    | Register Int
-    | ShiftedRegister Int ShiftType Int
-    | RegisterShiftedRegister Int ShiftType Int
+    = Immediate {-# UNPACK #-} !Word32 !(Maybe Bool)
+    | Register {-# UNPACK #-} !Int
+    | ShiftedRegister {-# UNPACK #-} !Int !ShiftType {-# UNPACK #-} !Int
+    | RegisterShiftedRegister {-# UNPACK #-} !Int !ShiftType {-# UNPACK #-} !Int
     deriving (Show, Eq)
 
 -- SignedByte and SignedHalfword are load widths.
@@ -64,7 +64,7 @@ data AddressMode
 
 data Instruction
     -- ALU operation, destination, first operand, second operand, set flags.
-    = Alu AluOp Int Operand Operand Bool
+    = Alu !AluOp {-# UNPACK #-} !Int !Operand !Operand !Bool
 
     -- Single data transfer.
     | LoadStore
@@ -89,9 +89,9 @@ data Instruction
         }
 
     -- Condition, signed byte offset, link.
-    | Branch Condition Int32 Bool
+    | Branch !Condition {-# UNPACK #-} !Int32 !Bool
 
-    | BranchExchange Int
+    | BranchExchange {-# UNPACK #-} !Int
 
     -- Signed, accumulate, set flags, destination, accumulator,
     -- second multiplicand, first multiplicand.
@@ -110,8 +110,8 @@ data Instruction
     | SWI Word32
 
     -- Thumb two-part long branch with link.
-    | BLHigh Int32
-    | BLLow Word32
+    | BLHigh {-# UNPACK #-} !Int32
+    | BLLow {-# UNPACK #-} !Word32
 
     -- Thumb ADD/SUB SP, offset.
     | AddSP Bool Word32

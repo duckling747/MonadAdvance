@@ -23,25 +23,25 @@ import qualified Data.Vector.Unboxed as UV
 
 
 data RenderBuffers = RenderBuffers
-    { rbBgColor   :: IOVector Word16
-    , rbBgPrio    :: IOVector Int
-    , rbBgPresent :: IOVector Bool
-    , rbObjColor  :: IOVector Word16
-    , rbObjPrio   :: IOVector Int
-    , rbObjSemi   :: IOVector Bool
-    , rbObjWin    :: IOVector Bool
-    , rbWinMask   :: IOVector Word8
+    { rbBgColor   :: {-# UNPACK #-} !(IOVector Word16)
+    , rbBgPrio    :: {-# UNPACK #-} !(IOVector Int)
+    , rbBgPresent :: {-# UNPACK #-} !(IOVector Word8)
+    , rbObjColor  :: {-# UNPACK #-} !(IOVector Word16)
+    , rbObjPrio   :: {-# UNPACK #-} !(IOVector Int)
+    , rbObjSemi   :: {-# UNPACK #-} !(IOVector Word8)
+    , rbObjWin    :: {-# UNPACK #-} !(IOVector Word8)
+    , rbWinMask   :: {-# UNPACK #-} !(IOVector Word8)
     }
 
 newRenderBuffers :: IO RenderBuffers
 newRenderBuffers = RenderBuffers
     <$> MV.replicate (4 * 240) 0
     <*> MV.replicate (4 * 240) 4
-    <*> MV.replicate (4 * 240) False
+    <*> MV.replicate (4 * 240) 0
     <*> MV.replicate 240 0
     <*> MV.replicate 240 4
-    <*> MV.replicate 240 False
-    <*> MV.replicate 240 False
+    <*> MV.replicate 240 0
+    <*> MV.replicate 240 0
     <*> MV.replicate 240 0x3F
 
 -- | Precomputed 32,768-entry OKLab cone-response LUT (O(1) per pixel, zero runtime pow).
@@ -126,10 +126,10 @@ renderScanlineRange bus RenderBuffers{..} fb y xStart xEnd =
         else do
             backdrop <- (.&. 0x7FFF) <$> readPal16 bus 0
 
-            MV.set rbBgPresent False
+            MV.set rbBgPresent 0
             MV.set rbObjPrio 4
-            MV.set rbObjSemi False
-            MV.set rbObjWin False
+            MV.set rbObjSemi 0
+            MV.set rbObjWin 0
 
             let bgColor   = rbBgColor
                 bgPrio    = rbBgPrio
@@ -251,10 +251,10 @@ renderScanlineRange bus RenderBuffers{..} fb y xStart xEnd =
                     p2 <- MV.unsafeRead bgPresent (480 + x)
                     p3 <- MV.unsafeRead bgPresent (720 + x)
 
-                    pr0 <- if p0 && testBit m 0 then MV.unsafeRead bgPrio x else pure 4
-                    pr1 <- if p1 && testBit m 1 then MV.unsafeRead bgPrio (240 + x) else pure 4
-                    pr2 <- if p2 && testBit m 2 then MV.unsafeRead bgPrio (480 + x) else pure 4
-                    pr3 <- if p3 && testBit m 3 then MV.unsafeRead bgPrio (720 + x) else pure 4
+                    pr0 <- if p0 /= 0 && testBit m 0 then MV.unsafeRead bgPrio x else pure 4
+                    pr1 <- if p1 /= 0 && testBit m 1 then MV.unsafeRead bgPrio (240 + x) else pure 4
+                    pr2 <- if p2 /= 0 && testBit m 2 then MV.unsafeRead bgPrio (480 + x) else pure 4
+                    pr3 <- if p3 /= 0 && testBit m 3 then MV.unsafeRead bgPrio (720 + x) else pure 4
 
                     c0 <- if pr0 < 4 then MV.unsafeRead bgColor x else pure 0
                     c1 <- if pr1 < 4 then MV.unsafeRead bgColor (240 + x) else pure 0
@@ -266,7 +266,7 @@ renderScanlineRange bus RenderBuffers{..} fb y xStart xEnd =
                         !tt0 = if objVis then (-1 :: Int) else 6
                         !topBit0 = if objVis then (4 :: Int) else 5
                         !topC0 = if objVis then oC else backdrop
-                        !topSemi0 = objVis && oS
+                        !topSemi0 = objVis && (oS /= 0)
 
                         !win0 = pr0 < tp0 || (pr0 == tp0 && 0 < tt0)
                         !tp1 = if win0 then pr0 else tp0
@@ -360,13 +360,13 @@ renderScanlineRange bus RenderBuffers{..} fb y xStart xEnd =
 pushBgPixel
     :: IOVector Word16
     -> IOVector Int
-    -> IOVector Bool
+    -> IOVector Word8
     -> Int -> Word16 -> Int -> Int -> IO ()
 pushBgPixel bgColor bgPrio bgPresent x col prio layer = do
     let !i = layer * 240 + x
     MV.unsafeWrite bgColor i col
     MV.unsafeWrite bgPrio i prio
-    MV.unsafeWrite bgPresent i True
+    MV.unsafeWrite bgPresent i 1
 
 computeWindowMask :: Bus -> Word16 -> Int -> IOVector Word8 -> IO ()
 computeWindowMask bus dispcnt y mask = do
@@ -409,7 +409,7 @@ computeWindowMask bus dispcnt y mask = do
             when (win1En && inRange y1T y1B y) $ fillWin 0 x1L x1R w1Mask
             when (win0En && inRange y0T y0B y) $ fillWin 0 x0L x0R w0Mask
 
-applyObjWindowMask :: Bus -> Word16 -> Int -> IOVector Word8 -> IOVector Bool -> IO ()
+applyObjWindowMask :: Bus -> Word16 -> Int -> IOVector Word8 -> IOVector Word8 -> IO ()
 applyObjWindowMask bus dispcnt y mask objWin = do
     winout <- readIo16 bus 0x4A
 
@@ -447,13 +447,13 @@ applyObjWindowMask bus dispcnt y mask objWin = do
                 isOw <- MV.unsafeRead objWin x
                 let insideW0 = inW0 && inRange x0L x0R x
                     insideW1 = inW1 && inRange x1L x1R x
-                when (isOw && not insideW0 && not insideW1) $
+                when (isOw /= 0 && not insideW0 && not insideW1) $
                     MV.unsafeWrite mask x objWMask
                 goOw (x + 1)
     goOw 0
 
 renderRegularBgLine
-    :: Bus -> IOVector Word16 -> IOVector Int -> IOVector Bool
+    :: Bus -> IOVector Word16 -> IOVector Int -> IOVector Word8
     -> IOVector Word8 -> Int -> Int -> IO ()
 renderRegularBgLine bus bgColor bgPrio bgPresent winMask y bg = do
     cnt  <- readIo16 bus (0x08 + bg * 2)
@@ -529,7 +529,7 @@ renderRegularBgLine bus bgColor bgPrio bgPresent winMask y bg = do
     goReg 0 (-1) 0
 
 renderAffineBgLine
-    :: Bus -> IOVector Word16 -> IOVector Int -> IOVector Bool
+    :: Bus -> IOVector Word16 -> IOVector Int -> IOVector Word8
     -> IOVector Word8 -> Int -> Int -> IO ()
 renderAffineBgLine bus bgColor bgPrio bgPresent winMask y bg = do
     cnt <- readIo16 bus (0x08 + bg * 2)
@@ -591,7 +591,7 @@ renderAffineBgLine bus bgColor bgPrio bgPresent winMask y bg = do
 
 renderObjLine
     :: Bus -> IOVector Word16 -> IOVector Int
-    -> IOVector Bool -> IOVector Bool -> Word16 -> Int -> IO ()
+    -> IOVector Word8 -> IOVector Word8 -> Word16 -> Int -> IO ()
 renderObjLine bus objColor objPrio objSemi objWin dispcnt y = do
     mos <- readIo16 bus 0x4C
     let is1D      = testBit dispcnt 6
@@ -708,14 +708,14 @@ renderObjLine bus objColor objPrio objSemi objWin dispcnt y = do
                                                     pure (if nib == 0 then 0 else 256 + palBank * 16 + fromIntegral nib)
                                             when (cIdx /= 0) $
                                                 if gfxMode == 2
-                                                    then MV.unsafeWrite objWin screenX True
+                                                    then MV.unsafeWrite objWin screenX 1
                                                     else do
                                                         curP <- MV.unsafeRead objPrio screenX
                                                         when (prio <= curP) $ do
                                                             bgr <- (.&. 0x7FFF) <$> readPal16 bus cIdx
                                                             MV.unsafeWrite objColor screenX bgr
                                                             MV.unsafeWrite objPrio screenX prio
-                                                            MV.unsafeWrite objSemi screenX (gfxMode == 1)
+                                                            MV.unsafeWrite objSemi screenX (if gfxMode == 1 then 1 else 0)
                                     goDx (dx + 1)
                         goDx 0
                 goObj (idx - 1)

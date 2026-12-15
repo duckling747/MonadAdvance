@@ -1,4 +1,4 @@
-{-# LANGUAGE BangPatterns, RecordWildCards #-}
+{-# LANGUAGE BangPatterns, RecordWildCards, StrictData, UnboxedTuples, MagicHash #-}
 
 module Memory.Bus
     ( Bus(..)
@@ -22,6 +22,12 @@ import Control.Exception (SomeException, catch)
 import Data.Bits ((.&.), (.|.), clearBit, complement, setBit, shiftL, shiftR, testBit, Bits (xor))
 import Data.Word (Word8, Word16, Word32, Word64)
 import GHC.Float (castDoubleToWord64, castWord64ToDouble)
+import GHC.Exts
+import GHC.Word (Word8(..), Word16(..), Word32(..))
+import GHC.IO (IO(..))
+import Data.Vector.Primitive.Mutable qualified as PMV
+import Data.Array.Byte (MutableByteArray(..))
+import Data.Vector.Unboxed.Base (MVector(MV_Word8))
 import Data.Int (Int8, Int32, Int64)
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
 import Data.ByteString qualified as BS
@@ -30,8 +36,8 @@ import Data.Time.Calendar.WeekDate (toWeekDate)
 import Data.Time.Clock (getCurrentTime)
 import Data.Time.LocalTime (getCurrentTimeZone, localDay, localTimeOfDay, todHour, todMin, todSec, utcToLocalTime)
 import Data.Foldable (forM_)
-import Data.Vector.Unboxed (Vector)
-import Data.Vector.Unboxed qualified as V
+import Data.Array.Byte (ByteArray(..))
+import Data.Primitive.ByteArray (sizeofByteArray)
 import Data.Vector.Unboxed.Mutable (IOVector)
 import Data.Vector.Storable.Mutable qualified as SMV
 import Data.Vector.Unboxed.Mutable qualified as MV
@@ -39,18 +45,18 @@ import Control.Monad (when)
 
 
 data Bus = Bus
-    { ewram         :: IOVector Word8
-    , iwram         :: IOVector Word8
-    , ioRegs        :: IOVector Word8
-    , waveRam       :: IOVector Word8
-    , palette       :: IOVector Word8
-    , vram          :: IOVector Word8
-    , oam           :: IOVector Word8
-    , rom           :: Vector Word8
+    { ewram         :: {-# UNPACK #-} !(IOVector Word8)
+    , iwram         :: {-# UNPACK #-} !(IOVector Word8)
+    , ioRegs        :: {-# UNPACK #-} !(IOVector Word8)
+    , waveRam       :: {-# UNPACK #-} !(IOVector Word8)
+    , palette       :: {-# UNPACK #-} !(IOVector Word8)
+    , vram          :: {-# UNPACK #-} !(IOVector Word8)
+    , oam           :: {-# UNPACK #-} !(IOVector Word8)
+    , rom           :: {-# UNPACK #-} !ByteArray
     , cartSaveType  :: SaveType
-    , timersReload  :: IOVector Word16
-    , timersSub     :: IOVector Word32
-    , flash         :: IOVector Word8
+    , timersReload  :: {-# UNPACK #-} !(IOVector Word16)
+    , timersSub     :: {-# UNPACK #-} !(IOVector Word32)
+    , flash         :: {-# UNPACK #-} !(IOVector Word8)
     , saveDirty     :: IORef Int
     , dma1Src       :: IORef Word32
     , dma2Src       :: IORef Word32
@@ -66,24 +72,24 @@ data Bus = Bus
     , bg2RefY       :: IORef Int32
     , bg3RefX       :: IORef Int32
     , bg3RefY       :: IORef Int32
-    , fifoABuf      :: IOVector Int8
+    , fifoABuf      :: {-# UNPACK #-} !(IOVector Int8)
     , fifoAHead     :: IORef Int
     , fifoATail     :: IORef Int
     , fifoACount    :: IORef Int
-    , fifoBBuf      :: IOVector Int8
+    , fifoBBuf      :: {-# UNPACK #-} !(IOVector Int8)
     , fifoBHead     :: IORef Int
     , fifoBTail     :: IORef Int
     , fifoBCount    :: IORef Int
     , latchA        :: IORef Int8
     , latchB        :: IORef Int8
-    , dsHistA       :: IOVector Double
-    , dsHistB       :: IOVector Double
-    , xfeedBufL     :: IOVector Double
-    , xfeedBufR     :: IOVector Double
+    , dsHistA       :: {-# UNPACK #-} !(IOVector Double)
+    , dsHistB       :: {-# UNPACK #-} !(IOVector Double)
+    , xfeedBufL     :: {-# UNPACK #-} !(IOVector Double)
+    , xfeedBufR     :: {-# UNPACK #-} !(IOVector Double)
     , xfeedIdx      :: IORef Int
-    , hleLastWav    :: IOVector Word32
-    , hleLastPtr    :: IOVector Word32
-    , audioBuf      :: SMV.IOVector Float
+    , hleLastWav    :: {-# UNPACK #-} !(IOVector Word32)
+    , hleLastPtr    :: {-# UNPACK #-} !(IOVector Word32)
+    , audioBuf      :: {-# UNPACK #-} !(SMV.IOVector Float)
     , audioBufLen   :: IORef Int
     , audioCycleSub :: IORef Word32
     , audioRateNum  :: IORef Word32
@@ -148,6 +154,42 @@ readScalarDbl v i = castWord64ToDouble <$> MV.unsafeRead v i
 {-# INLINE writeScalarDbl #-}
 writeScalarDbl :: MV.IOVector Word64 -> Int -> Double -> IO ()
 writeScalarDbl v i x = MV.unsafeWrite v i (castDoubleToWord64 x)
+
+{-# INLINE rdByteArr16 #-}
+rdByteArr16 :: MV.IOVector Word8 -> Int -> IO Word16
+rdByteArr16 (MV_Word8 (PMV.MVector _ _ (MutableByteArray mba))) (I# off) = IO $ \s ->
+    case readWord16Array# mba (off `uncheckedIShiftRA#` 1#) s of
+        (# s', w #) -> (# s', W16# w #)
+
+{-# INLINE rdByteArr32 #-}
+rdByteArr32 :: MV.IOVector Word8 -> Int -> IO Word32
+rdByteArr32 (MV_Word8 (PMV.MVector _ _ (MutableByteArray mba))) (I# off) = IO $ \s ->
+    case readWord32Array# mba (off `uncheckedIShiftRA#` 2#) s of
+        (# s', w #) -> (# s', W32# w #)
+
+{-# INLINE wrByteArr16 #-}
+wrByteArr16 :: MV.IOVector Word8 -> Int -> Word16 -> IO ()
+wrByteArr16 (MV_Word8 (PMV.MVector _ _ (MutableByteArray mba))) (I# off) (W16# w) = IO $ \s ->
+    case writeWord16Array# mba (off `uncheckedIShiftRA#` 1#) w s of
+        s' -> (# s', () #)
+
+{-# INLINE wrByteArr32 #-}
+wrByteArr32 :: MV.IOVector Word8 -> Int -> Word32 -> IO ()
+wrByteArr32 (MV_Word8 (PMV.MVector _ _ (MutableByteArray mba))) (I# off) (W32# w) = IO $ \s ->
+    case writeWord32Array# mba (off `uncheckedIShiftRA#` 2#) w s of
+        s' -> (# s', () #)
+
+{-# INLINE rdRom8 #-}
+rdRom8 :: ByteArray -> Int -> Word8
+rdRom8 (ByteArray ba#) (I# off#) = W8# (indexWord8Array# ba# off#)
+
+{-# INLINE rdRom16 #-}
+rdRom16 :: ByteArray -> Int -> Word16
+rdRom16 (ByteArray ba#) (I# off#) = W16# (indexWord16Array# ba# (off# `uncheckedIShiftRA#` 1#))
+
+{-# INLINE rdRom32 #-}
+rdRom32 :: ByteArray -> Int -> Word32
+rdRom32 (ByteArray ba#) (I# off#) = W32# (indexWord32Array# ba# (off# `uncheckedIShiftRA#` 2#))
 
 newBus :: Cartridge -> IO Bus
 newBus cart = do
@@ -302,7 +344,7 @@ raiseIrqFlag bus bitIdx = do
     write8Raw bus 0x04000203 (fromIntegral (next `shiftR` 8))
     ieFlags <- read16 bus 0x04000200
     if (ieFlags .&. next) /= 0
-        then writeIORef (halted bus) False
+        then writeIORef (halted bus) False >> writeScalarInt (busScalars bus) 27 0
         else pure ()
 
 readBiosWord :: Word32 -> Word32
@@ -354,7 +396,7 @@ read8 Bus{..} addr = case addr `shiftR` 24 of
     0x06 -> MV.unsafeRead vram    (vramOffset addr)
     0x07 -> MV.unsafeRead oam     (fromIntegral (addr .&. 0x3FF))
     r | r >= 0x08 && r <= 0x0D ->
-        if cartSaveType == SaveEEPROM && r == 0x0D && (V.length rom <= 0x01000000 || (addr .&. 0x01FFFF00) == 0x01FFFF00)
+        if cartSaveType == SaveEEPROM && r == 0x0D && (sizeofByteArray rom <= 0x01000000 || (addr .&. 0x01FFFF00) == 0x01FFFF00)
             then do
                 remBits <- readIORef eepromBits
                 if remBits > 0
@@ -365,7 +407,7 @@ read8 Bus{..} addr = case addr `shiftR` 24 of
                         pure b
                     else pure 1
             else do
-                gCtrl <- readIORef gpioCtrl
+                gCtrl <- fromIntegral <$> readScalarInt busScalars 28 :: IO Word8
                 if testBit gCtrl 0 && (addr == 0x080000C4 || addr == 0x080000C6 || addr == 0x080000C8)
                     then case addr of
                         0x080000C4 -> readIORef gpioData
@@ -373,8 +415,8 @@ read8 Bus{..} addr = case addr `shiftR` 24 of
                         _          -> pure gCtrl
                     else
                         let offset = fromIntegral (addr .&. 0x01FFFFFF)
-                        in if offset < V.length rom
-                            then pure (rom V.! offset)
+                        in if offset < sizeofByteArray rom
+                            then pure (rdRom8 rom offset)
                             else
                                 let hw = (addr `shiftR` 1) .&. 0xFFFF
                                     shiftAmt = fromIntegral (addr .&. 1) * 8
@@ -410,12 +452,21 @@ read16 bus@Bus{..} addr =
         r | r == 0x0E || r == 0x0F -> do
             b <- fromIntegral <$> read8 bus addr :: IO Word16
             pure (b .|. (b `shiftL` 8))
-        0x02 -> rdVec16 ewram (fromIntegral (aligned .&. 0x3FFFF))
-        0x03 -> rdVec16 iwram (fromIntegral (aligned .&. 0x7FFF))
-        0x06 -> rdVec16 vram  (vramOffset aligned)
+        0x02 -> rdByteArr16 ewram (fromIntegral (aligned .&. 0x3FFFF))
+        0x03 -> rdByteArr16 iwram (fromIntegral (aligned .&. 0x7FFF))
+        0x04 -> let off = aligned .&. 0xFFFFFF
+                in if off < 0x400 && (off < 0x90 || off > 0x9F)
+                    then rdByteArr16 ioRegs (fromIntegral off)
+                    else do
+                        b0 <- fromIntegral <$> read8 bus aligned
+                        b1 <- fromIntegral <$> read8 bus (aligned + 1)
+                        pure (b0 .|. (b1 `shiftL` 8))
+        0x05 -> rdByteArr16 palette (fromIntegral (aligned .&. 0x3FE))
+        0x06 -> rdByteArr16 vram  (vramOffset aligned)
+        0x07 -> rdByteArr16 oam   (fromIntegral (aligned .&. 0x3FE))
         r | r >= 0x08 && r <= 0x0D
             && cartSaveType == SaveEEPROM
-            && r == 0x0D && (V.length rom <= 0x01000000 || (aligned .&. 0x01FFFF00) == 0x01FFFF00) -> do
+            && r == 0x0D && (sizeofByteArray rom <= 0x01000000 || (aligned .&. 0x01FFFF00) == 0x01FFFF00) -> do
                 remBits <- readIORef eepromBits
                 if remBits > 0
                     then do
@@ -425,8 +476,8 @@ read16 bus@Bus{..} addr =
                         pure b
                     else pure 1
         r | r >= 0x08 && r <= 0x0D
-            && not (cartSaveType == SaveEEPROM && r == 0x0D && (V.length rom <= 0x01000000 || (aligned .&. 0x01FFFF00) == 0x01FFFF00)) -> do
-                gCtrl <- readIORef gpioCtrl
+            && not (cartSaveType == SaveEEPROM && r == 0x0D && (sizeofByteArray rom <= 0x01000000 || (aligned .&. 0x01FFFF00) == 0x01FFFF00)) -> do
+                gCtrl <- fromIntegral <$> readScalarInt busScalars 28 :: IO Word8
                 if testBit gCtrl 0 && (aligned == 0x080000C4 || aligned == 0x080000C6 || aligned == 0x080000C8)
                     then case aligned of
                         0x080000C4 -> fromIntegral <$> readIORef gpioData
@@ -434,19 +485,13 @@ read16 bus@Bus{..} addr =
                         _          -> pure (fromIntegral gCtrl)
                     else
                         let off = fromIntegral (aligned .&. 0x01FFFFFF)
-                        in if off + 1 < V.length rom
-                            then pure (fromIntegral (V.unsafeIndex rom off)
-                                   .|. (fromIntegral (V.unsafeIndex rom (off + 1)) `shiftL` 8))
+                        in if off + 1 < sizeofByteArray rom
+                            then pure (rdRom16 rom off)
                             else pure (fromIntegral ((aligned `shiftR` 1) .&. 0xFFFF))
         _ -> do
             b0 <- fromIntegral <$> read8 bus aligned
             b1 <- fromIntegral <$> read8 bus (aligned + 1)
             pure (b0 .|. (b1 `shiftL` 8))
-  where
-    rdVec16 vec off = do
-        b0 <- fromIntegral <$> MV.unsafeRead vec off
-        b1 <- fromIntegral <$> MV.unsafeRead vec (off + 1)
-        pure (b0 .|. (b1 `shiftL` 8))
 
 read32 :: Bus -> Word32 -> IO Word32
 read32 bus@Bus{..} addr =
@@ -455,17 +500,14 @@ read32 bus@Bus{..} addr =
         r | r == 0x0E || r == 0x0F -> do
             b <- fromIntegral <$> read8 bus addr :: IO Word32
             pure (b .|. (b `shiftL` 8) .|. (b `shiftL` 16) .|. (b `shiftL` 24))
-        0x02 -> rdVec32 ewram (fromIntegral (aligned .&. 0x3FFFF))
-        0x03 -> rdVec32 iwram (fromIntegral (aligned .&. 0x7FFF))
-        0x06 -> rdVec32 vram  (vramOffset aligned)
+        0x02 -> rdByteArr32 ewram (fromIntegral (aligned .&. 0x3FFFF))
+        0x03 -> rdByteArr32 iwram (fromIntegral (aligned .&. 0x7FFF))
+        0x06 -> rdByteArr32 vram  (vramOffset aligned)
         r | r >= 0x08 && r <= 0x0D
-            && not (cartSaveType == SaveEEPROM && r == 0x0D && (V.length rom <= 0x01000000 || (aligned .&. 0x01FFFF00) == 0x01FFFF00)) ->
+            && not (cartSaveType == SaveEEPROM && r == 0x0D && (sizeofByteArray rom <= 0x01000000 || (aligned .&. 0x01FFFF00) == 0x01FFFF00)) ->
                 let off = fromIntegral (aligned .&. 0x01FFFFFF)
-                in if off + 3 < V.length rom
-                    then pure (fromIntegral (V.unsafeIndex rom off)
-                           .|. (fromIntegral (V.unsafeIndex rom (off + 1)) `shiftL` 8)
-                           .|. (fromIntegral (V.unsafeIndex rom (off + 2)) `shiftL` 16)
-                           .|. (fromIntegral (V.unsafeIndex rom (off + 3)) `shiftL` 24))
+                in if off + 3 < sizeofByteArray rom
+                    then pure (rdRom32 rom off)
                     else
                         let lo16 = (aligned `shiftR` 1) .&. 0xFFFF
                             hi16 = ((aligned + 2) `shiftR` 1) .&. 0xFFFF
@@ -476,13 +518,6 @@ read32 bus@Bus{..} addr =
             b2 <- fromIntegral <$> read8 bus (aligned + 2)
             b3 <- fromIntegral <$> read8 bus (aligned + 3)
             pure (b0 .|. (b1 `shiftL` 8) .|. (b2 `shiftL` 16) .|. (b3 `shiftL` 24))
-  where
-    rdVec32 vec off = do
-        b0 <- fromIntegral <$> MV.unsafeRead vec off
-        b1 <- fromIntegral <$> MV.unsafeRead vec (off + 1)
-        b2 <- fromIntegral <$> MV.unsafeRead vec (off + 2)
-        b3 <- fromIntegral <$> MV.unsafeRead vec (off + 3)
-        pure (b0 .|. (b1 `shiftL` 8) .|. (b2 `shiftL` 16) .|. (b3 `shiftL` 24))
 
 write8 :: Bus -> Word32 -> Word8 -> IO ()
 write8 bus@Bus{..} addr val = case addr `shiftR` 24 of
@@ -663,11 +698,11 @@ write8 bus@Bus{..} addr val = case addr `shiftR` 24 of
         0x200 -> do
             MV.write ioRegs 0x200 val
             ifL <- MV.read ioRegs 0x202
-            when ((val .&. ifL) /= 0) $ writeIORef halted False
+            when ((val .&. ifL) /= 0) $ writeIORef halted False >> writeScalarInt busScalars 27 0
         0x201 -> do
             MV.write ioRegs 0x201 val
             ifH <- MV.read ioRegs 0x203
-            when ((val .&. ifH) /= 0) $ writeIORef halted False
+            when ((val .&. ifH) /= 0) $ writeIORef halted False >> writeScalarInt busScalars 27 0
         0x202 -> do
             cur <- MV.read ioRegs 0x202
             MV.write ioRegs 0x202 (cur .&. complement val)
@@ -683,7 +718,7 @@ write8 bus@Bus{..} addr val = case addr `shiftR` 24 of
 
         0x301 -> do
             MV.write ioRegs 0x301 val
-            writeIORef halted True
+            writeIORef halted True >> writeScalarInt busScalars 27 1
 
         off | off < 0x58 && off /= 0x04 && off /= 0x06 -> do
             flushPpuMidScanline bus
@@ -781,27 +816,17 @@ write16 bus@Bus{..} addr val =
         r | r == 0x0E || r == 0x0F ->
             let shiftAmt = fromIntegral (addr .&. 1) * 8
             in write8 bus addr (fromIntegral ((val `shiftR` shiftAmt) .&. 0xFF))
-        0x05 -> do
-            flushPpuMidScanline bus
-            let off = fromIntegral (aligned .&. 0x3FE)
-            MV.unsafeWrite palette off       (fromIntegral val)
-            MV.unsafeWrite palette (off + 1) (fromIntegral (val `shiftR` 8))
-        0x06 -> do
-            flushPpuMidScanline bus
-            let off = vramOffset aligned
-            MV.unsafeWrite vram off       (fromIntegral val)
-            MV.unsafeWrite vram (off + 1) (fromIntegral (val `shiftR` 8))
-        0x07 -> do
-            flushPpuMidScanline bus
-            let off = fromIntegral (aligned .&. 0x3FE)
-            MV.unsafeWrite oam off       (fromIntegral val)
-            MV.unsafeWrite oam (off + 1) (fromIntegral (val `shiftR` 8))
+        0x02 -> wrByteArr16 ewram (fromIntegral (aligned .&. 0x3FFFF)) val
+        0x03 -> wrByteArr16 iwram (fromIntegral (aligned .&. 0x7FFF)) val
+        0x05 -> flushPpuMidScanline bus >> wrByteArr16 palette (fromIntegral (aligned .&. 0x3FE)) val
+        0x06 -> flushPpuMidScanline bus >> wrByteArr16 vram (vramOffset aligned) val
+        0x07 -> flushPpuMidScanline bus >> wrByteArr16 oam (fromIntegral (aligned .&. 0x3FE)) val
         r | r >= 0x08 && r <= 0x0D
             && (aligned == 0x080000C4 || aligned == 0x080000C6 || aligned == 0x080000C8) ->
                 writeGpio16 bus aligned val
         r | r >= 0x08 && r <= 0x0D
             && cartSaveType == SaveEEPROM
-            && r == 0x0D && (V.length rom <= 0x01000000 || (aligned .&. 0x01FFFF00) == 0x01FFFF00) ->
+            && r == 0x0D && (sizeofByteArray rom <= 0x01000000 || (aligned .&. 0x01FFFF00) == 0x01FFFF00) ->
                 writeEepromBit bus (fromIntegral (val .&. 1))
         _ -> do
             write8 bus aligned       (fromIntegral val)
@@ -881,12 +906,18 @@ write32 bus@Bus{..} addr val =
         r | r == 0x0E || r == 0x0F ->
             let shiftAmt = fromIntegral (addr .&. 3) * 8
             in write8 bus addr (fromIntegral ((val `shiftR` shiftAmt) .&. 0xFF))
+        0x02 -> wrByteArr32 ewram (fromIntegral (aligned .&. 0x3FFFF)) val
+        0x03 -> wrByteArr32 iwram (fromIntegral (aligned .&. 0x7FFF)) val
+        0x05 -> flushPpuMidScanline bus >> wrByteArr32 palette (fromIntegral (aligned .&. 0x3FC)) val
+        0x06 -> flushPpuMidScanline bus >> wrByteArr32 vram (vramOffset aligned) val
+        0x07 -> flushPpuMidScanline bus >> wrByteArr32 oam (fromIntegral (aligned .&. 0x3FC)) val
         _ -> case aligned of
             0x040000A0 -> pushWord fifoABuf fifoATail fifoACount
             0x040000A4 -> pushWord fifoBBuf fifoBTail fifoBCount
             _ -> do
                 write16 bus aligned       (fromIntegral val)
                 write16 bus (aligned + 2) (fromIntegral (val `shiftR` 16))
+
 
 
 write8Raw :: Bus -> Word32 -> Word8 -> IO ()
@@ -930,17 +961,12 @@ stepTimers bus@Bus{..} totalCycles = sliceLoop totalCycles False
 
     sliceLoop 0 anyIrq = pure anyIrq
     sliceLoop remCycles anyIrq = do
-        sub <- readIORef audioCycleSub
-        rateNum <- readIORef audioRateNum
+        sub <- fromIntegral <$> readScalarW64 busScalars 23 :: IO Word32
+        rateNum <- fromIntegral <$> readScalarW64 busScalars 22 :: IO Word32
         timerDistance <- nextTimerOverflow
 
         let untilSample = max 1 ((131072 - sub + rateNum - 1) `div` max 1 rateNum)
-            step = minimum
-                [ remCycles
-                , 308
-                , untilSample
-                , timerDistance
-                ]
+            !step = min (min remCycles 308) (min untilSample timerDistance)
 
         irq <- stepTimersSlice bus step
         stepAudioMixer bus step
@@ -1140,9 +1166,9 @@ runFifoDma bus@Bus{..} ch expectedDst
 
 stepPsgEnvelopes :: Bus -> Word32 -> IO ()
 stepPsgEnvelopes bus@Bus{..} cycles = do
-    lSub <- readIORef psgLenSub
+    lSub <- fromIntegral <$> readScalarW64 busScalars 24 :: IO Word32
     let lTotal = lSub + cycles
-    writeIORef' psgLenSub (lTotal `mod` 65536)
+    writeScalarW64 busScalars 24 (fromIntegral (lTotal `mod` 65536))
     when (lTotal >= 65536) $ do
         s1CntX <- read16 bus 0x04000064
         s2CntH <- read16 bus 0x0400006C
@@ -1162,9 +1188,9 @@ stepPsgEnvelopes bus@Bus{..} cycles = do
             writeIORef' psgLen3 (if l3 > 1 then l3 - 1 else 0)
 
     -- 128 Hz Sweep clock (131,072 cycles) for Channel 1
-    swSub <- readIORef psgSweepSub
+    swSub <- fromIntegral <$> readScalarW64 busScalars 25 :: IO Word32
     let swTotal = swSub + cycles
-    writeIORef' psgSweepSub (swTotal `mod` 131072)
+    writeScalarW64 busScalars 25 (fromIntegral (swTotal `mod` 131072))
     when (swTotal >= 131072) $ do
         s1CntL <- read16 bus 0x04000060
         s1CntX <- read16 bus 0x04000064
@@ -1187,9 +1213,9 @@ stepPsgEnvelopes bus@Bus{..} cycles = do
                             write8Raw bus 0x04000065 (fromIntegral (nextX `shiftR` 8))
                 else MV.unsafeWrite hleLastWav 3 (swCnt + 1)
 
-    sub <- readIORef psgEnvSub
+    sub <- fromIntegral <$> readScalarW64 busScalars 26 :: IO Word32
     let total = sub + cycles
-    writeIORef' psgEnvSub (total `mod` 262144)
+    writeScalarW64 busScalars 26 (fromIntegral (total `mod` 262144))
     when (total >= 262144) $ do
         s1CntH <- read16 bus 0x04000062
         s2CntL <- read16 bus 0x04000068
@@ -1213,12 +1239,12 @@ stepAudioMixer :: Bus -> Word32 -> IO ()
 stepAudioMixer bus@Bus{..} cycles = do
     stepPsgEnvelopes bus cycles
 
-    sub     <- readIORef audioCycleSub
-    rateNum <- readIORef audioRateNum
+    sub     <- fromIntegral <$> readScalarW64 busScalars 23 :: IO Word32
+    rateNum <- fromIntegral <$> readScalarW64 busScalars 22 :: IO Word32
     let total   = sub + cycles * rateNum
         samples = total `div` 131072
 
-    writeIORef' audioCycleSub (total `mod` 131072)
+    writeScalarW64 busScalars 23 (fromIntegral (total `mod` 131072))
 
     when (samples > 0) $ do
         sndCntX <- read16 bus 0x04000084
@@ -1271,17 +1297,17 @@ stepAudioMixer bus@Bus{..} cycles = do
 
                     evalSquare8x p freq duty vol =
                         let dp = freq / (sampleRate * 8.0)
-                            step !ph !acc 0 = (ph, acc * 0.125)
+                            step !ph !acc 0 = (# ph, acc * 0.125 #)
                             step !ph !acc k =
                                 let !ph1 = ph + dp
                                     !phw = ph1 - fromIntegral (floor ph1 :: Int)
                                     !v   = if phw < duty then 1.0 else -1.0
                                 in step phw (acc + v) (k - 1)
                         in if vol > 0 && freq > 0 && freq < 21000.0
-                            then let (!pw, !avg) = step p 0 (8 :: Int)
-                                 in (pw, avg * (vol / 15.0))
+                            then let !(# pw, avg #) = step p 0 (8 :: Int)
+                                 in (# pw, avg * (vol / 15.0) #)
                             else let !p1 = p + freq / sampleRate
-                                 in (p1 - fromIntegral (floor p1 :: Int), 0)
+                                 in (# p1 - fromIntegral (floor p1 :: Int), 0 #)
 
                     psgGain = case sndCntH .&. 0x3 of
                         0 -> 0.25
@@ -1305,11 +1331,11 @@ stepAudioMixer bus@Bus{..} cycles = do
                     genOneSample !idx 0 = pure idx
                     genOneSample !idx n = do
                         p1 <- readScalarDbl busScalars 6
-                        let (!p1w, !c1) = evalSquare8x p1 freq1 duty1 vol1
+                        let !(# p1w, c1 #) = evalSquare8x p1 freq1 duty1 vol1
                         writeScalarDbl busScalars 6 p1w
 
                         p2 <- readScalarDbl busScalars 7
-                        let (!p2w, !c2) = evalSquare8x p2 freq2 duty2 vol2
+                        let !(# p2w, c2 #) = evalSquare8x p2 freq2 duty2 vol2
                         writeScalarDbl busScalars 7 p2w
 
                         p3 <- readScalarDbl busScalars 8
@@ -1574,7 +1600,7 @@ executeDmaTransfer bus ch base ctrl = do
                     dmaLoop (i + 1)
                         (fromIntegral (fromIntegral sAddr + sStep :: Int64))
                         (fromIntegral (fromIntegral dAddr + dStep :: Int64))
-        when (cartSaveType bus == SaveEEPROM && (dst `shiftR` 24) == 0x0D && (V.length (rom bus) <= 0x01000000 || (dst .&. 0x01FFFF00) == 0x01FFFF00)) $
+        when (cartSaveType bus == SaveEEPROM && (dst `shiftR` 24) == 0x0D && (sizeofByteArray (rom bus) <= 0x01000000 || (dst .&. 0x01FFFF00) == 0x01FFFF00)) $
             if count == 17 || count == 81 then writeIORef (eepromAddrBits bus) 14
             else when (count == 9 || count == 73) $ writeIORef (eepromAddrBits bus) 6
         dmaLoop 0 src dst
@@ -1637,7 +1663,7 @@ readLiveRtcBytes includeDate = do
 
 writeGpio16 :: Bus -> Word32 -> Word16 -> IO ()
 writeGpio16 Bus{..} aligned val = case aligned of
-    0x080000C8 -> writeIORef gpioCtrl (fromIntegral (val .&. 1))
+    0x080000C8 -> let !v = val .&. 1 in writeIORef gpioCtrl (fromIntegral v) >> writeScalarInt busScalars 28 (fromIntegral v)
     0x080000C6 -> writeIORef gpioDir  (fromIntegral (val .&. 0xF))
     0x080000C4 -> do
         prev <- readIORef gpioData
@@ -1750,14 +1776,14 @@ memoryAccessCycles bus addr isSeq = case addr `shiftR` 24 of
     0x02 -> pure 3
     r | r >= 0x08 && r <= 0x0D -> do
         waitcnt <- read16 bus 0x04000204
-        let nTbl = [4, 3, 2, 8] :: [Int]
+        let nLookup :: Int -> Int; nLookup x = case x .&. 3 of { 0 -> 4; 1 -> 3; 2 -> 2; _ -> 8 }
             ws = case r of
                 0x08 -> (waitcnt `shiftR` 2) .&. 0x7
                 0x09 -> (waitcnt `shiftR` 2) .&. 0x7
                 0x0A -> (waitcnt `shiftR` 5) .&. 0x7
                 0x0B -> (waitcnt `shiftR` 5) .&. 0x7
                 _    -> (waitcnt `shiftR` 8) .&. 0x7
-            nCycles = nTbl !! fromIntegral (ws .&. 3)
+            nCycles = nLookup (fromIntegral ws)
             sCycles = if testBit ws 2
                 then 1
                 else case r of
@@ -1769,8 +1795,8 @@ memoryAccessCycles bus addr isSeq = case addr `shiftR` 24 of
         pure (1 + if isSeq then sCycles else nCycles)
     r | r == 0x0E || r == 0x0F -> do
         waitcnt <- read16 bus 0x04000204
-        let nTbl = [4, 3, 2, 8] :: [Int]
-        pure (1 + (nTbl !! fromIntegral (waitcnt .&. 3)))
+        let nLookup :: Int -> Int; nLookup x = case x .&. 3 of { 0 -> 4; 1 -> 3; 2 -> 2; _ -> 8 }
+        pure (1 + (nLookup (fromIntegral waitcnt)))
     _ -> pure 1
 
 
@@ -1779,13 +1805,13 @@ updateWaitStates Bus{..} = do
     lo <- fromIntegral <$> MV.unsafeRead ioRegs 0x204 :: IO Word16
     hi <- fromIntegral <$> MV.unsafeRead ioRegs 0x205 :: IO Word16
     let wc   = lo .|. (hi `shiftL` 8)
-        nTbl = [4, 3, 2, 8] :: [Int]
-        sramN = nTbl !! fromIntegral (wc .&. 3)
-        ws0N  = nTbl !! fromIntegral ((wc `shiftR` 2) .&. 3)
+        nLookup :: Int -> Int; nLookup x = case x .&. 3 of { 0 -> 4; 1 -> 3; 2 -> 2; _ -> 8 }
+        sramN = nLookup (fromIntegral wc)
+        ws0N  = nLookup (fromIntegral (wc `shiftR` 2))
         ws0S  = if testBit wc 4 then 1 else 2
-        ws1N  = nTbl !! fromIntegral ((wc `shiftR` 5) .&. 3)
+        ws1N  = nLookup (fromIntegral (wc `shiftR` 5))
         ws1S  = if testBit wc 7 then 1 else 4
-        ws2N  = nTbl !! fromIntegral ((wc `shiftR` 8) .&. 3)
+        ws2N  = nLookup (fromIntegral (wc `shiftR` 8))
         ws2S  = if testBit wc 10 then 1 else 8
         pfEn  = if testBit wc 14 then 1 else 0
     MV.unsafeWrite waitStates 0 ws0N

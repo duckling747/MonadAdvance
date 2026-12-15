@@ -76,7 +76,6 @@ enterHBlank cpu bus rbufs fb line = do
         when (prev < 240) $
             renderScanlineRange bus rbufs fb (fromIntegral line) prev 240
         writeScalarInt (busScalars bus) 36 240
-        writeIORef (ppuFlushHook bus) (\_ -> pure ())
         pb2 <- fromIntegral <$> read16 bus 0x04000022 :: IO Int16
         pd2 <- fromIntegral <$> read16 bus 0x04000026 :: IO Int16
         pb3 <- fromIntegral <$> read16 bus 0x04000032 :: IO Int16

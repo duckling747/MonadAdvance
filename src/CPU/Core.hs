@@ -31,8 +31,9 @@ import Data.Bits
     , testBit
     , countTrailingZeros
     )
-import Data.IORef (readIORef, writeIORef)
+import Data.IORef (writeIORef)
 import Data.Int (Int8, Int16, Int32, Int64)
+import Data.Word (Word64)
 import Cartridge (Cartridge)
 import Data.Vector.Mutable qualified as BV
 import Data.Vector.Unboxed.Mutable (IOVector)
@@ -58,20 +59,20 @@ data CpuMode
     deriving (Show, Eq)
 
 data CPU = CPU
-    { regs    :: IOVector Word32
-    , cpsr    :: IOVector Word32
-    , bankUsr :: IOVector Word32
-    , bankFiq :: IOVector Word32
-    , bankIrq :: IOVector Word32
-    , bankSvc :: IOVector Word32
-    , bankAbt :: IOVector Word32
-    , bankUnd       :: IOVector Word32
-    , spsr          :: IOVector Word32
-    , pipeState     :: IOVector Word32
-    , armCacheTag   :: IOVector Word32
-    , armCacheVal   :: BV.IOVector Instruction
-    , thumbCacheTag :: IOVector Word32
-    , thumbCacheVal :: BV.IOVector Instruction
+    { regs          :: {-# UNPACK #-} !(IOVector Word32)
+    , cpsr          :: {-# UNPACK #-} !(IOVector Word32)
+    , bankUsr       :: {-# UNPACK #-} !(IOVector Word32)
+    , bankFiq       :: {-# UNPACK #-} !(IOVector Word32)
+    , bankIrq       :: {-# UNPACK #-} !(IOVector Word32)
+    , bankSvc       :: {-# UNPACK #-} !(IOVector Word32)
+    , bankAbt       :: {-# UNPACK #-} !(IOVector Word32)
+    , bankUnd       :: {-# UNPACK #-} !(IOVector Word32)
+    , spsr          :: {-# UNPACK #-} !(IOVector Word32)
+    , pipeState     :: {-# UNPACK #-} !(IOVector Word32)
+    , armCacheTag   :: {-# UNPACK #-} !(IOVector Word32)
+    , armCacheVal   :: {-# UNPACK #-} !(BV.IOVector Instruction)
+    , thumbCacheTag :: {-# UNPACK #-} !(IOVector Word32)
+    , thumbCacheVal :: {-# UNPACK #-} !(BV.IOVector Instruction)
     }
 
 parseMode :: Word32 -> CpuMode
@@ -152,19 +153,22 @@ switchMode cpu oldMode newMode
         saveStackLink oldMode
         loadStackLink newMode
   where
+    copy5 src srcOff dst dstOff =
+        let loop !i
+                | i == 5 = pure ()
+                | otherwise = do
+                    v <- MV.unsafeRead src (srcOff + i)
+                    MV.unsafeWrite dst (dstOff + i) v
+                    loop (i + 1)
+        in loop 0
+
     switchFiqBank
         | oldMode == ModeFIQ && newMode /= ModeFIQ = do
-            forM_ [0..4] $ \i ->
-                MV.unsafeRead (regs cpu) (8 + i) >>= MV.unsafeWrite (bankFiq cpu) i
-            forM_ [0..4] $ \i ->
-                MV.unsafeRead (bankUsr cpu) i >>= MV.unsafeWrite (regs cpu) (8 + i)
-
+            copy5 (regs cpu) 8 (bankFiq cpu) 0
+            copy5 (bankUsr cpu) 0 (regs cpu) 8
         | oldMode /= ModeFIQ && newMode == ModeFIQ = do
-            forM_ [0..4] $ \i ->
-                MV.unsafeRead (regs cpu) (8 + i) >>= MV.unsafeWrite (bankUsr cpu) i
-            forM_ [0..4] $ \i ->
-                MV.unsafeRead (bankFiq cpu) i >>= MV.unsafeWrite (regs cpu) (8 + i)
-
+            copy5 (regs cpu) 8 (bankUsr cpu) 0
+            copy5 (bankFiq cpu) 0 (regs cpu) 8
         | otherwise = pure ()
 
     saveStackLink mode =
@@ -251,10 +255,24 @@ checkCondition flags cond =
     v = testBit flags 28
 
 
+finishStepCycles :: Bus -> IOVector Word32 -> Int -> Int -> Int -> IO Int
+finishStepCycles bus ps region fetchWait !baseCyc = do
+    when (region >= 0x08 && region <= 0x0D) $ do
+        pfEn <- MV.unsafeRead (waitStates bus) 16
+        if pfEn == 1
+            then do
+                pfAfterFetch <- readScalarInt (busScalars bus) 18
+                sWaitVal     <- readScalarInt (busScalars bus) 19
+                let !internal = max 0 (baseCyc - 1)
+                    !gained   = internal `div` max 1 sWaitVal
+                MV.unsafeWrite ps 1 (fromIntegral (min 8 (pfAfterFetch + gained)))
+            else MV.unsafeWrite ps 1 0
+    pure (baseCyc + fetchWait)
+
 stepCPU :: CPU -> Bus -> IO ()
 stepCPU cpu bus = do
-    isHalted <- readIORef (halted bus)
-    if isHalted
+    isHalted <- readScalarInt (busScalars bus) 27
+    if isHalted /= 0
         then writeScalarInt (busScalars bus) 14 1 >> writeScalarInt (busScalars bus) 15 1
         else do
             flags0 <- MV.unsafeRead (cpsr cpu) 0
@@ -318,54 +336,35 @@ stepCPU cpu bus = do
                             writeScalarInt (busScalars bus) 19 1
                             pure 0
 
-            let finishCycles !baseCyc = do
-                    when (region >= 0x08 && region <= 0x0D) $ do
-                        pfEn <- MV.unsafeRead (waitStates bus) 16
-                        if pfEn == 1
-                            then do
-                                pfAfterFetch <- readScalarInt (busScalars bus) 18
-                                sWaitVal     <- readScalarInt (busScalars bus) 19
-                                let !internal = max 0 (baseCyc - 1)
-                                    !gained   = internal `div` max 1 sWaitVal
-                                MV.unsafeWrite ps 1 (fromIntegral (min 8 (pfAfterFetch + gained)))
-                            else MV.unsafeWrite ps 1 0
-                    pure (baseCyc + fetchWait)
-
-            let fetchStage addr =
-                    if isThumb
-                        then fromIntegral <$> read16 bus addr
-                        else read32 bus addr
-
             pValW <- MV.unsafeRead ps 2
             pThmW <- MV.unsafeRead ps 3
             pAddr <- MV.unsafeRead ps 4
             let thumbW = if isThumb then 1 else 0 :: Word32
-            let !isPipeHit = pValW == 1 && pThmW == thumbW && pAddr == pc
+                !isPipeHit = pValW == 1 && pThmW == thumbW && pAddr == pc
                 !refillExtra = if isPipeHit then 0 else 2
-            opcode <-
+            (opcode, pipeOp2) <-
                 if isPipeHit
                     then do
                         op0 <- MV.unsafeRead ps 5
                         op1 <- MV.unsafeRead ps 6
-                        op2 <- fetchStage (pc + stepBytes * 2)
+                        op2 <- if isThumb then fromIntegral <$> read16 bus (pc + 4) else read32 bus (pc + 8)
                         MV.unsafeWrite ps 4 (pc + stepBytes)
                         MV.unsafeWrite ps 5 op1
                         MV.unsafeWrite ps 6 op2
-                        pure op0
+                        pure (op0, op2)
                     else do
-                        op0 <- fetchStage pc
-                        op1 <- fetchStage (pc + stepBytes)
-                        op2 <- fetchStage (pc + stepBytes * 2)
+                        op0 <- if isThumb then fromIntegral <$> read16 bus pc else read32 bus pc
+                        op1 <- if isThumb then fromIntegral <$> read16 bus (pc + stepBytes) else read32 bus (pc + stepBytes)
+                        op2 <- if isThumb then fromIntegral <$> read16 bus (pc + stepBytes * 2) else read32 bus (pc + stepBytes * 2)
                         MV.unsafeWrite ps 2 1
                         MV.unsafeWrite ps 3 thumbW
                         MV.unsafeWrite ps 4 (pc + stepBytes)
                         MV.unsafeWrite ps 5 op1
                         MV.unsafeWrite ps 6 op2
-                        pure op0
+                        pure (op0, op2)
 
             if isThumb
                 then do
-                    pipeOp2 <- MV.unsafeRead ps 6
                     let op16 = fromIntegral opcode :: Word16
                         p16  = fromIntegral pipeOp2 :: Word16
                         op32 = (fromIntegral p16 .|. (fromIntegral p16 `shiftL` 16)) :: Word32
@@ -386,11 +385,10 @@ stepCPU cpu bus = do
                     ok <- executeInstruction cpu bus pc True instruction
                     if ok
                         then do
-                            tot <- finishCycles (estimateInstructionCycles instruction + refillExtra)
+                            tot <- finishStepCycles bus ps region fetchWait (estimateInstructionCycles instruction + refillExtra)
                             writeScalarInt (busScalars bus) 14 1 >> writeScalarInt (busScalars bus) 15 tot
                         else writeScalarInt (busScalars bus) 14 0 >> writeScalarInt (busScalars bus) 15 0
                 else do
-                    pipeOp2 <- MV.unsafeRead ps 6
                     writeScalarW64 (busScalars bus) 20 . fromIntegral $ pipeOp2
                     let condition =
                             decodeCondition
@@ -413,12 +411,12 @@ stepCPU cpu bus = do
                             ok <- executeInstruction cpu bus pc False instruction
                             if ok
                                 then do
-                                    tot <- finishCycles (estimateInstructionCycles instruction + refillExtra)
+                                    tot <- finishStepCycles bus ps region fetchWait (estimateInstructionCycles instruction + refillExtra)
                                     writeScalarInt (busScalars bus) 14 1 >> writeScalarInt (busScalars bus) 15 tot
                                 else writeScalarInt (busScalars bus) 14 0 >> writeScalarInt (busScalars bus) 15 0
                         else do
                             setReg cpu 15 (pc + 4)
-                            tot <- finishCycles (1 + refillExtra)
+                            tot <- finishStepCycles bus ps region fetchWait (1 + refillExtra)
                             writeScalarInt (busScalars bus) 14 1 >> writeScalarInt (busScalars bus) 15 tot
 
 estimateInstructionCycles :: Instruction -> Int
@@ -574,20 +572,16 @@ executeInstruction cpu bus pc thumb instruction =
             oldHi <- getReg cpu rdHi
             oldLo <- getReg cpu rdLo
 
-            let toSigned x = toInteger (fromIntegral x :: Int32)
-                productValue =
-                    if signed
-                        then toSigned a * toSigned b
-                        else toInteger a * toInteger b
-                oldValue =
-                    (toInteger oldHi `shiftL` 32) .|. toInteger oldLo
-                result =
-                    if accumulate then productValue + oldValue
-                                  else productValue
-                mask64 = (1 `shiftL` 64) - 1
-                result64 = result .&. mask64
-                lo = fromInteger (result64 .&. 0xFFFFFFFF)
-                hi = fromInteger ((result64 `shiftR` 32) .&. 0xFFFFFFFF)
+            let !productValue :: Word64
+                    | signed =
+                        let !sa = fromIntegral (fromIntegral a :: Int32) :: Int64
+                            !sb = fromIntegral (fromIntegral b :: Int32) :: Int64
+                        in fromIntegral (sa * sb)
+                    | otherwise = (fromIntegral a :: Word64) * (fromIntegral b :: Word64)
+                !oldValue = ((fromIntegral oldHi :: Word64) `shiftL` 32) .|. (fromIntegral oldLo :: Word64)
+                !result64 = if accumulate then productValue + oldValue else productValue
+                !lo = fromIntegral (result64 .&. 0xFFFFFFFF) :: Word32
+                !hi = fromIntegral (result64 `shiftR` 32) :: Word32
 
             setReg cpu rdLo lo
             setReg cpu rdHi hi
@@ -966,7 +960,7 @@ executeSwi cpu bus pc instrLen num = do
 
         -- Halt
         0x02 -> do
-            writeIORef (halted bus) True
+            writeIORef (halted bus) True >> writeScalarInt (busScalars bus) 27 1
             setReg cpu 15 nextPc
 
         -- IntrWait
@@ -986,7 +980,7 @@ executeSwi cpu bus pc instrLen num = do
                     flags <- MV.unsafeRead (cpsr cpu) 0
                     writeCPSR cpu (clearBit flags 7)
                     write16 bus 0x04000208 1
-                    writeIORef (halted bus) True
+                    writeIORef (halted bus) True >> writeScalarInt (busScalars bus) 27 1
 
         -- VBlankIntrWait
         0x05 -> do
@@ -999,7 +993,7 @@ executeSwi cpu bus pc instrLen num = do
                     flags <- MV.unsafeRead (cpsr cpu) 0
                     writeCPSR cpu (clearBit flags 7)
                     write16 bus 0x04000208 1
-                    writeIORef (halted bus) True
+                    writeIORef (halted bus) True >> writeScalarInt (busScalars bus) 27 1
 
         -- Div
         0x06 -> do
@@ -1165,7 +1159,7 @@ executeSwi cpu bus pc instrLen num = do
 
         -- Stop (low power mode; wakes on Keypad/GamePak/Serial IRQ)
         0x03 -> do
-            writeIORef (halted bus) True
+            writeIORef (halted bus) True >> writeScalarInt (busScalars bus) 27 1
             setReg cpu 15 nextPc
 
         -- GetBiosChecksum

@@ -2,6 +2,8 @@
 
 module Main (main) where
 
+import Control.Monad.ST (runST)
+import Data.Primitive.ByteArray (fillByteArray, newByteArray, unsafeFreezeByteArray)
 import Cartridge (Cartridge(..), SaveType(..), SensorType(..), loadCartridge)
 import Control.Monad (forM_, unless, void, when)
 import CPU.ALU (barrelShiftImm)
@@ -10,7 +12,6 @@ import CPU.Instruction (ShiftType(..))
 import Data.Bits ((.&.))
 import Data.IORef (readIORef)
 import Data.List (isInfixOf, isSuffixOf, sort)
-import Data.Vector.Unboxed qualified as V
 import Data.Vector.Unboxed.Mutable qualified as MV
 import Data.Vector.Storable.Mutable qualified as SMV
 import Data.Bits ((.|.), shiftL)
@@ -47,7 +48,7 @@ dummyCart = Cartridge
     , gameCode   = "ATST"
     , saveType   = SaveSRAM
     , sensorType = SensorNone
-    , romData    = V.replicate 0x100 0
+    , romData    = runST $ do { mba <- newByteArray 0x100; fillByteArray mba 0 0x100 0; unsafeFreezeByteArray mba }
     }
 
 -- | Run a single ARM instruction at 0x02000000 in IWRAM/EWRAM.

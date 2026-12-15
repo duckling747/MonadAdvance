@@ -32,18 +32,19 @@ jobs:
           cabal-version: 'latest'
 
       - name: Build & Package Windows x86_64
-        env:
-          PKG_CONFIG_PATH: /c/msys64/ucrt64/lib/pkgconfig
         run: |
-          export PATH="/c/ghcup/bin:/c/msys64/ucrt64/bin:$PATH"
+          MSYS_PREFIX=$(cygpath -u "${MINGW_PREFIX:-/c/msys64/ucrt64}")
+          export PATH="/c/ghcup/bin:$MSYS_PREFIX/bin:$PATH"
+          export PKG_CONFIG_PATH="$MSYS_PREFIX/lib/pkgconfig"
           which ghc cabal pkg-config
+          pkg-config --modversion sdl2
           cabal update
-          cabal build -O2 exe:monadadvance --extra-include-dirs=/c/msys64/ucrt64/include --extra-lib-dirs=/c/msys64/ucrt64/lib
+          cabal build -O2 exe:monadadvance --extra-include-dirs="$MSYS_PREFIX/include" --extra-lib-dirs="$MSYS_PREFIX/lib"
           mkdir -p dist-win
           cp "$(cabal list-bin -O2 exe:monadadvance)" dist-win/monadadvance.exe
-          cp /c/msys64/ucrt64/bin/SDL2.dll dist-win/
+          cp "$MSYS_PREFIX/bin/SDL2.dll" dist-win/
           for dll in libwinpthread-1.dll libgcc_s_seh-1.dll libstdc++-6.dll; do
-            [ -f "/c/msys64/ucrt64/bin/$dll" ] && cp "/c/msys64/ucrt64/bin/$dll" dist-win/
+            [ -f "$MSYS_PREFIX/bin/$dll" ] && cp "$MSYS_PREFIX/bin/$dll" dist-win/
           done
           cp README.md LICENSE dist-win/
 

@@ -16,6 +16,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Setup MSYS2 & SDL2
+        id: msys2
         uses: msys2/setup-msys2@v2
         with:
           msystem: UCRT64
@@ -33,7 +34,7 @@ jobs:
 
       - name: Build & Package Windows x86_64
         run: |
-          MSYS_PREFIX=$(cygpath -u "${MINGW_PREFIX:-/c/msys64/ucrt64}")
+          MSYS_PREFIX="$(cygpath -u "${{ steps.msys2.outputs.msys2-location }}")/ucrt64"
           export PATH="/c/ghcup/bin:$MSYS_PREFIX/bin:$PATH"
           export PKG_CONFIG_PATH="$MSYS_PREFIX/lib/pkgconfig"
           which ghc cabal pkg-config

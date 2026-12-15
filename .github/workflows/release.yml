@@ -83,6 +83,7 @@ jobs:
             install_name_tool -id @executable_path/libs/libSDL3.0.dylib dist-mac/libs/libSDL3.0.dylib
             install_name_tool -add_rpath @executable_path/libs dist-mac/monadadvance 2>/dev/null || true
           fi
+          codesign --force -s - dist-mac/libs/*.dylib dist-mac/monadadvance
           cp README.md LICENSE dist-mac/
 
       - uses: actions/upload-artifact@v4

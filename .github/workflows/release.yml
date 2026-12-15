@@ -44,7 +44,7 @@ jobs:
           mkdir -p dist-win
           cp "$(cabal list-bin -O2 exe:monadadvance)" dist-win/monadadvance.exe
           cp "$MSYS_PREFIX/bin/SDL2.dll" dist-win/
-          for dll in libwinpthread-1.dll libgcc_s_seh-1.dll libstdc++-6.dll; do
+          for dll in SDL3.dll libwinpthread-1.dll libgcc_s_seh-1.dll libstdc++-6.dll; do
             [ -f "$MSYS_PREFIX/bin/$dll" ] && cp "$MSYS_PREFIX/bin/$dll" dist-win/
           done
           cp README.md LICENSE dist-win/
@@ -76,6 +76,13 @@ jobs:
           mkdir -p dist-mac/libs
           cp "$(cabal list-bin -O2 exe:monadadvance)" dist-mac/monadadvance
           dylibbundler -od -b -x dist-mac/monadadvance -d dist-mac/libs/ -p @executable_path/libs/
+          SDL3_LIB="$(brew --prefix sdl3)/lib/libSDL3.0.dylib"
+          if [ -f "$SDL3_LIB" ]; then
+            cp -L "$SDL3_LIB" dist-mac/libs/libSDL3.0.dylib
+            chmod 755 dist-mac/libs/libSDL3.0.dylib
+            install_name_tool -id @executable_path/libs/libSDL3.0.dylib dist-mac/libs/libSDL3.0.dylib
+            install_name_tool -add_rpath @executable_path/libs dist-mac/monadadvance 2>/dev/null || true
+          fi
           cp README.md LICENSE dist-mac/
 
       - uses: actions/upload-artifact@v4

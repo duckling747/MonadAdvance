@@ -63,3 +63,20 @@ if os(osx)
 
     gcc-options:
       -O2
+
+if os(windows)
+  program-options
+    ghc-options:
+      -fexcess-precision
+      -funbox-strict-fields
+      -optc-O2
+      -Wall
+      -Wcompat
+      -Wincomplete-uni-patterns
+      -Wincomplete-record-updates
+      -Widentities
+      -Wredundant-constraints
+      -Wunused-top-binds
+
+    gcc-options:
+      -O2

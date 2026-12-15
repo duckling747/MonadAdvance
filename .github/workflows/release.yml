@@ -1,5 +1,8 @@
 name: Build & Release Binaries
 
+permissions:
+  contents: write
+
 on:
   push:
     branches: [ master, main ]
@@ -13,7 +16,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Setup MSYS2 & SDL2
         id: msys2
@@ -37,19 +40,53 @@ jobs:
           MSYS_PREFIX="$(cygpath -u "${{ steps.msys2.outputs.msys2-location }}")/ucrt64"
           export PATH="/c/ghcup/bin:$MSYS_PREFIX/bin:$PATH"
           export PKG_CONFIG_PATH="$MSYS_PREFIX/lib/pkgconfig"
-          which ghc cabal pkg-config
-          pkg-config --modversion sdl2
           cabal update
           cabal build -O2 exe:monadadvance --extra-include-dirs="$MSYS_PREFIX/include" --extra-lib-dirs="$MSYS_PREFIX/lib"
           mkdir -p dist-win
-          cp "$(cabal list-bin -O2 exe:monadadvance)" dist-win/monadadvance.exe
+          cp "$(cabal list-bin -O2 exe:monadadvance)" dist-win/monadadvance-core.exe
+          cat << 'WINC' > launcher_win.c
+          #include <windows.h>
+          #include <commdlg.h>
+          #include <stdio.h>
+          int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmdLine, int nShow) {
+              char romPath[MAX_PATH] = {0};
+              if (__argc > 1 && __argv[1][0] != '\0') {
+                  snprintf(romPath, MAX_PATH, "%s", __argv[1]);
+              } else {
+                  OPENFILENAMEA ofn = {0};
+                  ofn.lStructSize = sizeof(ofn);
+                  ofn.lpstrFilter = "Game Boy Advance ROM (*.gba)\0*.gba\0All Files (*.*)\0*.*\0";
+                  ofn.lpstrFile = romPath;
+                  ofn.nMaxFile = MAX_PATH;
+                  ofn.lpstrTitle = "Select a Game Boy Advance ROM (.gba)";
+                  ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+                  if (!GetOpenFileNameA(&ofn)) return 0;
+              }
+              char exeDir[MAX_PATH] = {0};
+              GetModuleFileNameA(NULL, exeDir, MAX_PATH);
+              char *slash = strrchr(exeDir, '\\');
+              if (slash) *slash = '\0';
+              char cmd[MAX_PATH * 2 + 64];
+              snprintf(cmd, sizeof(cmd), "\"%s\\monadadvance-core.exe\" \"%s\"", exeDir, romPath);
+              STARTUPINFOA si = {0};
+              PROCESS_INFORMATION pi = {0};
+              si.cb = sizeof(si);
+              if (CreateProcessA(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+                  WaitForSingleObject(pi.hProcess, INFINITE);
+                  CloseHandle(pi.hProcess);
+                  CloseHandle(pi.hThread);
+              }
+              return 0;
+          }
+          WINC
+          gcc -O2 -mwindows launcher_win.c -lcomdlg32 -o dist-win/MonadAdvance.exe
           cp "$MSYS_PREFIX/bin/SDL2.dll" dist-win/
           for dll in SDL3.dll libwinpthread-1.dll libgcc_s_seh-1.dll libstdc++-6.dll; do
             [ -f "$MSYS_PREFIX/bin/$dll" ] && cp "$MSYS_PREFIX/bin/$dll" dist-win/
           done
           cp README.md LICENSE dist-win/
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: MonadAdvance-windows-x86_64
           path: dist-win/
@@ -57,7 +94,7 @@ jobs:
   build-macos:
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Install SDL2 & dylibbundler
         run: brew install sdl2 dylibbundler
@@ -68,24 +105,37 @@ jobs:
           ghc-version: '9.14.1'
           cabal-version: 'latest'
 
-      - name: Test, Build & Bundle macOS
+      - name: Test & Bundle MonadAdvance.app
         run: |
           cabal update
           cabal test
-          cabal build -O2 exe:monadadvance
-          mkdir -p dist-mac/libs
-          cp "$(cabal list-bin -O2 exe:monadadvance)" dist-mac/monadadvance
-          dylibbundler -od -b -x dist-mac/monadadvance -d dist-mac/libs/ -p @executable_path/libs/
-          SDL3_LIB="$(brew --prefix sdl3)/lib/libSDL3.0.dylib"
-          if [ -f "$SDL3_LIB" ]; then
-            cp -L "$SDL3_LIB" dist-mac/libs/libSDL3.dylib
-            chmod 755 dist-mac/libs/libSDL3.dylib
-            install_name_tool -id @loader_path/libSDL3.dylib dist-mac/libs/libSDL3.dylib
-          fi
-          codesign --force -s - dist-mac/libs/*.dylib dist-mac/monadadvance
-          cp README.md LICENSE dist-mac/
+          chmod +x bundle_me_into_a_mac_executable.sh
+          ./bundle_me_into_a_mac_executable.sh
+          mkdir -p dist-mac
+          mv MonadAdvance-*-macos-*.zip dist-mac/
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: MonadAdvance-macos-arm64
           path: dist-mac/
+
+  publish-release:
+    needs: [ build-windows, build-macos ]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          path: artifacts
+
+      - name: Prepare Release Assets
+        run: |
+          mkdir -p release-assets
+          cp artifacts/MonadAdvance-macos-arm64/*.zip release-assets/
+          (cd artifacts/MonadAdvance-windows-x86_64 && zip -r ../../release-assets/MonadAdvance-${GITHUB_REF_NAME#v}-windows-x86_64.zip .)
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release-assets/*.zip

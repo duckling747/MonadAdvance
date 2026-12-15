@@ -2,7 +2,11 @@
 set -euo pipefail
 shopt -s nullglob
 
-VERSION="1.1.0.2"
+if [[ "${GITHUB_REF_NAME:-}" == v* ]]; then
+  VERSION="${GITHUB_REF_NAME#v}"
+else
+  VERSION="1.1.0.2"
+fi
 APP="MonadAdvance.app"
 APP_EXEC="MonadAdvance"
 ARCHIVE="MonadAdvance-${VERSION}-macos-$(uname -m).zip"
@@ -82,6 +86,14 @@ dylibbundler -od -b \
   -x "$APP/Contents/MacOS/monadadvance-bin" \
   -d "$APP/Contents/Frameworks/" \
   -p @executable_path/../Frameworks/ 2>&1 | sed 's/^/    /'
+
+SDL3_LIB="$(brew --prefix sdl3)/lib/libSDL3.0.dylib"
+if [ -f "$SDL3_LIB" ]; then
+  cp -L "$SDL3_LIB" "$APP/Contents/Frameworks/libSDL3.dylib"
+  chmod 755 "$APP/Contents/Frameworks/libSDL3.dylib"
+  install_name_tool -id @loader_path/libSDL3.dylib "$APP/Contents/Frameworks/libSDL3.dylib"
+  rm -f "$APP/Contents/Frameworks/libSDL3.0.dylib"
+fi
 
 echo "==> Verifying linked libraries & detecting minimum macOS version"
 otool -L "$APP/Contents/MacOS/monadadvance-bin" | sed 's/^/    /'

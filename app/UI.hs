@@ -7,12 +7,19 @@ module UI
     , drawPanel
     , drawButton
     , drawText
+    , FileDialogState
+    , initFileDialog
+    , drawFileDialog
     ) where
 
-import Control.Monad (when)
+import Control.Exception (SomeException, catch)
+import Control.Monad (foldM, when)
 import Data.Bits (testBit)
-import Data.Char (ord, toUpper)
+import Data.Char (ord, toLower, toUpper)
 import Data.Foldable (forM_)
+import Data.List (isSuffixOf, sortOn)
+import System.Directory (doesDirectoryExist, getCurrentDirectory, listDirectory)
+import System.FilePath ((</>), isDrive, pathSeparator, takeDirectory)
 import Data.Word (Word8)
 import Foreign.C.Types (CInt)
 import SDL qualified
@@ -135,9 +142,169 @@ glyphRows c = case c of
     '/' -> [0x02,0x06,0x0C,0x18,0x30,0x60,0x40,0x00]
     '(' -> [0x0C,0x18,0x30,0x30,0x30,0x18,0x0C,0x00]
     ')' -> [0x30,0x18,0x0C,0x0C,0x0C,0x18,0x30,0x00]
+    '[' -> [0x3C,0x30,0x30,0x30,0x30,0x30,0x3C,0x00]
+    ']' -> [0x3C,0x0C,0x0C,0x0C,0x0C,0x0C,0x3C,0x00]
+    '_' -> [0x00,0x00,0x00,0x00,0x00,0x00,0x7E,0x00]
     '=' -> [0x00,0x00,0x7E,0x00,0x7E,0x00,0x00,0x00]
     '+' -> [0x00,0x18,0x18,0x7E,0x18,0x18,0x00,0x00]
     '!' -> [0x18,0x18,0x18,0x18,0x18,0x00,0x18,0x00]
     ' ' -> [0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00]
     _ | ord c < 32 -> [0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00]
     _   -> [0x7E,0x42,0x42,0x42,0x42,0x42,0x7E,0x00]
+
+data FileEntry = FileEntry
+    { feName  :: !String
+    , fePath  :: !FilePath
+    , feIsDir :: !Bool
+    } deriving (Eq, Show)
+
+data FileDialogState = FileDialogState
+    { fdDir      :: !FilePath
+    , fdEntries  :: ![FileEntry]
+    , fdSelected :: !Int
+    , fdScroll   :: !Int
+    } deriving (Eq, Show)
+
+initFileDialog :: IO FileDialogState
+initFileDialog = getCurrentDirectory >>= refreshFileDialog
+
+detectDriveEntries :: IO [FileEntry]
+detectDriveEntries = do
+    let letters = [ [c, ':', '\\'] | c <- ['A'..'Z'] ]
+    existing <- foldM (\acc drv -> do
+        ok <- doesDirectoryExist drv `catch` (\(_ :: SomeException) -> pure False)
+        pure (if ok then FileEntry drv drv True : acc else acc)) [] letters
+    pure (reverse existing)
+
+refreshFileDialog :: FilePath -> IO FileDialogState
+refreshFileDialog dir = do
+    rawNames <- listDirectory dir `catch` (\(_ :: SomeException) -> pure [])
+    entries <- foldM (\acc name -> do
+        let full = dir </> name
+        isDir <- doesDirectoryExist full `catch` (\(_ :: SomeException) -> pure False)
+        if isDir || ".gba" `isSuffixOf` map toLower name
+            then pure (FileEntry name full isDir : acc)
+            else pure acc) [] rawNames
+    let sorted = sortOn (\e -> (not (feIsDir e), map toLower (feName e))) entries
+        parent = takeDirectory dir
+        withParent
+            | parent /= dir = FileEntry ".." parent True : sorted
+            | isDrive dir && pathSeparator == '\\' = FileEntry "[DRIVES]" "" True : sorted
+            | otherwise = sorted
+    pure FileDialogState
+        { fdDir      = dir
+        , fdEntries  = withParent
+        , fdSelected = 0
+        , fdScroll   = 0
+        }
+
+openDriveList :: IO FileDialogState
+openDriveList = do
+    drives <- detectDriveEntries
+    pure FileDialogState
+        { fdDir      = "DRIVES"
+        , fdEntries  = drives
+        , fdSelected = 0
+        , fdScroll   = 0
+        }
+
+drawFileDialog
+    :: SDL.Renderer
+    -> UiInput
+    -> Int
+    -> [SDL.Scancode]
+    -> FileDialogState
+    -> IO (FileDialogState, Maybe FilePath, Bool)
+drawFileDialog r inp wheelY pressedKeys st0 = do
+    let panel = Rect 60 45 600 390
+        listRect@(Rect lx ly lw _lh) = Rect 76 116 568 264
+        rowH = 24 :: CInt
+        visibleRows = 11 :: Int
+        total = length (fdEntries st0)
+
+    drawPanel r panel "SELECT GBA ROM"
+
+    let dirStr = let s = fdDir st0 in if length s > 50 then "..." <> drop (length s - 47) s else s
+    drawText r 76 86 1 (SDL.V4 175 170 215 255) dirStr
+
+    upClicked <- drawButton r inp (Rect 500 78 64 26) "UP"
+    cancelClicked <- drawButton r inp (Rect 572 78 72 26) "ESC"
+
+    SDL.rendererDrawColor r SDL.$= SDL.V4 18 16 30 255
+    SDL.fillRect r (Just (toSdlRect listRect))
+    SDL.rendererDrawColor r SDL.$= SDL.V4 95 80 165 255
+    SDL.drawRect r (Just (toSdlRect listRect))
+
+    let keyDelta
+            | elem SDL.ScancodeUp pressedKeys   = -1
+            | elem SDL.ScancodeDown pressedKeys = 1
+            | otherwise                         = 0
+        sel1 = max 0 (min (max 0 (total - 1)) (fdSelected st0 + keyDelta))
+        scr1 = max 0 (min (max 0 (total - visibleRows)) (fdScroll st0 - wheelY))
+        scr2 = if sel1 < scr1 then sel1
+               else if sel1 >= scr1 + visibleRows then sel1 - visibleRows + 1
+               else scr1
+
+    let visibleSlice = take visibleRows (drop scr2 (zip [0..] (fdEntries st0)))
+    (hoveredIdx, clickedEntry) <- foldM
+        (\(hAcc, cAcc) (idx, entry) -> do
+            let rowIdx = fromIntegral (idx - scr2) :: CInt
+                rBox = Rect (lx + 2) (ly + 2 + rowIdx * rowH) (lw - 4) (rowH - 2)
+                isHov = pointInRect (uiMouseX inp) (uiMouseY inp) rBox
+                isSel = idx == sel1
+            when (isSel || isHov) $ do
+                SDL.rendererDrawColor r SDL.$=
+                    if isHov then SDL.V4 92 74 170 255 else SDL.V4 64 52 120 255
+                SDL.fillRect r (Just (toSdlRect rBox))
+            let prefix = if feIsDir entry then "[DIR] " else "      "
+                col = if feIsDir entry
+                      then SDL.V4 150 235 205 255
+                      else SDL.V4 240 240 255 255
+                label = take 64 (prefix <> feName entry)
+            drawText r (lx + 8) (ly + 8 + rowIdx * rowH) 1 col label
+            let nextH = if isHov then Just idx else hAcc
+                nextC = if isHov && uiClicked inp then Just entry else cAcc
+            pure (nextH, nextC)
+        )
+        (Nothing, Nothing)
+        visibleSlice
+
+    let sel2 = maybe sel1 id hoveredIdx
+        st1  = st0 { fdSelected = sel2, fdScroll = scr2 }
+
+    openBtnClicked <- drawButton r inp (Rect 484 390 160 32) "OPEN"
+
+    let activateEntry :: FileEntry -> IO (FileDialogState, Maybe FilePath, Bool)
+        activateEntry ent
+            | feIsDir ent && null (fePath ent) = do
+                nextSt <- openDriveList
+                pure (nextSt, Nothing, False)
+            | feIsDir ent = do
+                nextSt <- refreshFileDialog (fePath ent)
+                pure (nextSt, Nothing, False)
+            | otherwise = pure (st1, Just (fePath ent), True)
+
+    if cancelClicked || elem SDL.ScancodeEscape pressedKeys
+        then pure (st1, Nothing, True)
+        else if upClicked || elem SDL.ScancodeBackspace pressedKeys
+            then do
+                let cur = fdDir st1
+                    parent = takeDirectory cur
+                if cur == "DRIVES"
+                    then pure (st1, Nothing, False)
+                    else if parent /= cur
+                        then do
+                            nextSt <- refreshFileDialog parent
+                            pure (nextSt, Nothing, False)
+                        else if isDrive cur && pathSeparator == '\\'
+                            then do
+                                nextSt <- openDriveList
+                                pure (nextSt, Nothing, False)
+                            else pure (st1, Nothing, False)
+            else case clickedEntry of
+                Just ent -> activateEntry ent
+                Nothing
+
+                    | (openBtnClicked || elem SDL.ScancodeReturn pressedKeys) && sel2 < total ->
+                        activateEntry (fdEntries st1 !! sel2)
+                    | otherwise -> pure (st1, Nothing, False)

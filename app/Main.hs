@@ -22,7 +22,6 @@ import Foreign.Marshal.Alloc (mallocBytes, free)
 import Foreign.Marshal.Utils (with)
 import Foreign.Ptr (Ptr, castPtr, nullFunPtr, nullPtr)
 import Foreign.Storable (pokeElemOff)
-import Graphics.UI.TinyFileDialogs (openFileDialog)
 import Memory.Bus (Bus(..), loadSaveFile, newBus, raiseIrqFlag, readScalarInt, stepTimers, writeSaveFile, writeScalarInt)
 import PPU.PPU (beginScanline, enterHBlank)
 import PPU.Render (RenderBuffers, newRenderBuffers)
@@ -31,7 +30,7 @@ import SDL.Raw.Audio qualified as RawAudio
 import SDL.Raw.Enum qualified as RawEnum
 import SDL.Raw.Types qualified as RawTypes
 import System.Environment (getArgs)
-import UI (Rect(..), UiInput(..), drawButton, drawPanel, drawText)
+import UI (Rect(..), UiInput(..), drawButton, drawFileDialog, drawPanel, drawText, initFileDialog)
 
 {-# NOINLINE sqrtLut #-}
 sqrtLut :: UV.Vector Word32
@@ -76,18 +75,6 @@ startSession romPath = do
             loadSaveFile bus savPath
             cpu <- newCPU cart
             pure (Right (EmuSession savPath cart bus cpu))
-
-pickRomFile :: IO (Maybe FilePath)
-pickRomFile = do
-    mFiles <- openFileDialog
-        "Open Game Boy Advance ROM"
-        ""
-        ["*.gba", "*.GBA"]
-        "Game Boy Advance ROMs (*.gba)"
-        False
-    pure $ case mFiles of
-        Just (f:_) -> Just (T.unpack f)
-        _          -> Nothing
 
 setAppWindowIcon :: SDL.Window -> IO ()
 setAppWindowIcon (InternalTypes.Window winPtr) =
@@ -158,7 +145,8 @@ runEmulatorApp initialRomPath = do
 
     showGridRef <- newIORef True
     sessionRef  <- newIORef Nothing
-    menuOpenRef <- newIORef True
+    menuOpenRef   <- newIORef True
+    fileDialogRef <- newIORef Nothing
     statusRef   <- newIORef "DROP A .GBA FILE OR CLICK OPEN ROM"
 
     let loadRomIntoSession :: FilePath -> IO ()
@@ -220,9 +208,10 @@ runEmulatorApp initialRomPath = do
                 (path:_) -> loadRomIntoSession path
                 []       -> pure ()
 
+            mFdNow <- readIORef fileDialogRef
             mSess <- readIORef sessionRef
-            case mSess of
-                Just _ | hasToggleMenu events -> do
+            case (mFdNow, mSess) of
+                (Nothing, Just _) | hasToggleMenu events -> do
                     cur <- readIORef menuOpenRef
                     writeIORef menuOpenRef (not cur)
                 _ -> pure ()
@@ -246,37 +235,67 @@ runEmulatorApp initialRomPath = do
 
             let showOverlay = menuOpen || case mSessNow of { Nothing -> True; Just _ -> False }
             when showOverlay $ do
-                SDL.P (SDL.V2 mx my) <- SDL.getAbsoluteMouseLocation
+                SDL.P (SDL.V2 rawMx rawMy) <- SDL.getAbsoluteMouseLocation
+                SDL.V2 winW winH <- SDL.get (SDL.windowSize window)
                 mouseBtns <- SDL.getMouseButtons
-                let inp = UiInput
+                let scaleX = fromIntegral (max 1 winW) / 720.0 :: Double
+                    scaleY = fromIntegral (max 1 winH) / 480.0 :: Double
+                    scale  = min scaleX scaleY
+                    offX   = (fromIntegral winW - 720.0 * scale) * 0.5
+                    offY   = (fromIntegral winH - 480.0 * scale) * 0.5
+                    mx     = round ((fromIntegral rawMx - offX) / scale)
+                    my     = round ((fromIntegral rawMy - offY) / scale)
+                    inp = UiInput
                         { uiMouseX    = mx
                         , uiMouseY    = my
                         , uiMouseDown = mouseBtns SDL.ButtonLeft
                         , uiClicked   = hasLeftClickRelease events
                         }
-                    panel = Rect 90 95 540 290
-                drawPanel renderer panel "MONADADVANCE"
+                    wheelY = sum
+                        [ fromIntegral y
+                        | ev <- events
+                        , SDL.MouseWheelEvent mwe <- [SDL.eventPayload ev]
+                        , let SDL.V2 _ y = SDL.mouseWheelEventPos mwe
+                        ]
+                    pressedKeys =
+                        [ SDL.keysymScancode (SDL.keyboardEventKeysym ke)
+                        | ev <- events
+                        , SDL.KeyboardEvent ke <- [SDL.eventPayload ev]
+                        , SDL.keyboardEventKeyMotion ke == SDL.Pressed
+                        ]
+                mFd <- readIORef fileDialogRef
+                case mFd of
+                    Just fdState -> do
+                        (nextFd, mChosen, shouldClose) <- drawFileDialog renderer inp wheelY pressedKeys fdState
+                        if shouldClose
+                            then do
+                                writeIORef fileDialogRef Nothing
+                                case mChosen of
+                                    Just path -> loadRomIntoSession path
+                                    Nothing   -> pure ()
+                            else writeIORef fileDialogRef (Just nextFd)
+                    Nothing -> do
+                        let panel = Rect 90 95 540 290
+                        drawPanel renderer panel "MONADADVANCE"
 
-                statusMsg <- readIORef statusRef
-                drawText renderer 114 146 1 (SDL.V4 210 205 240 255) statusMsg
+                        statusMsg <- readIORef statusRef
+                        drawText renderer 114 146 1 (SDL.V4 210 205 240 255) statusMsg
 
-                openClicked <- drawButton renderer inp (Rect 114 182 230 44) "OPEN ROM..."
-                when openClicked $ do
-                    mPath <- pickRomFile
-                    case mPath of
-                        Just p  -> loadRomIntoSession p
-                        Nothing -> pure ()
+                        openClicked <- drawButton renderer inp (Rect 114 182 230 44) "OPEN ROM..."
+                        when openClicked $ do
+                            fd <- initFileDialog
+                            writeIORef fileDialogRef (Just fd)
 
-                case mSessNow of
-                    Just _ -> do
-                        resumeClicked <- drawButton renderer inp (Rect 364 182 230 44) "RESUME (ESC)"
-                        when resumeClicked $
-                            writeIORef menuOpenRef False
-                    Nothing -> pure ()
+                        case mSessNow of
+                            Just _ -> do
+                                resumeClicked <- drawButton renderer inp (Rect 364 182 230 44) "RESUME (ESC)"
+                                when resumeClicked $
+                                    writeIORef menuOpenRef False
+                            Nothing -> pure ()
 
-                drawText renderer 114 256 1 (SDL.V4 165 160 195 255) "CONTROLS: Z=A  X=B  ENTER=START  BACKSPACE=SELECT"
-                drawText renderer 114 278 1 (SDL.V4 165 160 195 255) "          A/S=L/R   G=GRID   ESC=MENU"
-                drawText renderer 114 316 1 (SDL.V4 130 125 160 255) "TIP: DRAG AND DROP ANY .GBA FILE ONTO THIS WINDOW"
+                        drawText renderer 114 256 1 (SDL.V4 165 160 195 255) "CONTROLS: Z=A  X=B  ENTER=START  BACKSPACE=SELECT"
+                        drawText renderer 114 278 1 (SDL.V4 165 160 195 255) "          A/S=L/R   G=GRID   ESC=MENU"
+                        drawText renderer 114 316 1 (SDL.V4 130 125 160 255) "TIP: DRAG AND DROP ANY .GBA FILE ONTO THIS WINDOW"
 
             SDL.present renderer
 

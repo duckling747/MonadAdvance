@@ -1,4 +1,4 @@
-{-# LANGUAGE OverloadedStrings, RecordWildCards, BangPatterns, UnboxedTuples #-}
+{-# LANGUAGE CPP, OverloadedStrings, RecordWildCards, BangPatterns, UnboxedTuples #-}
 
 module Main (main) where
 
@@ -29,8 +29,37 @@ import SDL qualified
 import SDL.Raw.Audio qualified as RawAudio
 import SDL.Raw.Enum qualified as RawEnum
 import SDL.Raw.Types qualified as RawTypes
+import Foreign.C.String (withCString)
 import System.Environment (getArgs)
 import UI (Rect(..), UiInput(..), drawButton, drawFileDialog, drawPanel, drawText, initFileDialog)
+
+foreign import ccall unsafe "SDL_SetHint"
+    c_sdlSetHint :: Ptr a -> Ptr a -> IO Int
+
+#if defined(mingw32_HOST_OS)
+import Foreign.C.Types (CUInt(..))
+foreign import stdcall unsafe "timeBeginPeriod"
+    c_timeBeginPeriod :: CUInt -> IO CUInt
+foreign import stdcall unsafe "timeEndPeriod"
+    c_timeEndPeriod :: CUInt -> IO CUInt
+#endif
+
+enableHighResTimer :: IO ()
+enableHighResTimer = do
+    withCString "SDL_TIMER_RESOLUTION" $ \k ->
+        withCString "1" $ \v ->
+            void $ c_sdlSetHint (castPtr k) (castPtr v)
+#if defined(mingw32_HOST_OS)
+    void $ c_timeBeginPeriod 1
+#endif
+
+disableHighResTimer :: IO ()
+disableHighResTimer = do
+#if defined(mingw32_HOST_OS)
+    void $ c_timeEndPeriod 1
+#else
+    pure ()
+#endif
 
 {-# NOINLINE sqrtLut #-}
 sqrtLut :: UV.Vector Word32
@@ -94,6 +123,7 @@ setAppWindowIcon (InternalTypes.Window winPtr) =
 
 runEmulatorApp :: Maybe FilePath -> IO ()
 runEmulatorApp initialRomPath = do
+    enableHighResTimer
     SDL.initialize [SDL.InitVideo, SDL.InitAudio]
 
     let desiredSpec = RawTypes.AudioSpec
@@ -339,6 +369,7 @@ runEmulatorApp initialRomPath = do
     SDL.destroyWindow window
     free fbBytesPtr
     SDL.quit
+    disableHighResTimer
 
 maybeToList :: Maybe a -> [a]
 maybeToList (Just x) = [x]

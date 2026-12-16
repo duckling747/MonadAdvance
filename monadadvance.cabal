@@ -102,6 +102,7 @@ executable monadadvance
     default-language: GHC2024
     if os(windows)
         ghc-options:     -optl-mwindows
+        extra-libraries: winmm
 
 test-suite monadadvance-test
     import:           warnings

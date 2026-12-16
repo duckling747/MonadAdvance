@@ -41,7 +41,8 @@ jobs:
           export PATH="/c/ghcup/bin:$MSYS_PREFIX/bin:$PATH"
           export PKG_CONFIG_PATH="$MSYS_PREFIX/lib/pkgconfig"
           cabal update
-          cabal build -O2 exe:monadadvance --extra-include-dirs="$MSYS_PREFIX/include" --extra-lib-dirs="$MSYS_PREFIX/lib"
+          windres assets/monadadvance.rc -O coff -o assets/monadadvance_res.o
+          cabal build -O2 exe:monadadvance --extra-include-dirs="$MSYS_PREFIX/include" --extra-lib-dirs="$MSYS_PREFIX/lib" --ghc-options="$PWD/assets/monadadvance_res.o"
           mkdir -p dist-win
           cp "$(cabal list-bin -O2 exe:monadadvance)" dist-win/MonadAdvance.exe
           cp "$MSYS_PREFIX/bin/SDL2.dll" dist-win/

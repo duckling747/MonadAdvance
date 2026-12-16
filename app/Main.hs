@@ -7,7 +7,10 @@ import CPU.Core (CPU, newCPU, stepCPU)
 import Control.Exception (SomeException, catch)
 import Control.Monad (when, void)
 import Data.Bits ((.&.), (.|.), clearBit, complement, setBit, shiftL, shiftR, testBit)
-import Data.ByteString.Unsafe (unsafePackCStringLen)
+import Data.ByteString.Unsafe (unsafePackCStringLen, unsafeUseAsCString)
+import IconData (iconRgba64)
+import SDL.Internal.Types qualified as InternalTypes
+import SDL.Raw.Video qualified as RawVideo
 import Data.IORef (IORef, newIORef, readIORef, writeIORef)
 import Data.Text qualified as T
 import Data.Vector.Storable.Mutable qualified as SMV
@@ -86,6 +89,22 @@ pickRomFile = do
         Just (f:_) -> Just (T.unpack f)
         _          -> Nothing
 
+setAppWindowIcon :: SDL.Window -> IO ()
+setAppWindowIcon (InternalTypes.Window winPtr) =
+    unsafeUseAsCString iconRgba64 $ \ptr -> do
+        surf <- RawVideo.createRGBSurfaceFrom
+            (castPtr ptr)
+            64 64
+            32
+            (64 * 4)
+            0x000000FF
+            0x0000FF00
+            0x00FF0000
+            0xFF000000
+        when (surf /= nullPtr) $ do
+            RawVideo.setWindowIcon winPtr surf
+            RawVideo.freeSurface surf
+
 runEmulatorApp :: Maybe FilePath -> IO ()
 runEmulatorApp initialRomPath = do
     SDL.initialize [SDL.InitVideo, SDL.InitAudio]
@@ -111,6 +130,7 @@ runEmulatorApp initialRomPath = do
             { SDL.windowInitialSize = SDL.V2 720 480
             , SDL.windowResizable   = True
             }
+    setAppWindowIcon window
     renderer <- SDL.createRenderer window (-1) SDL.defaultRenderer
         { SDL.rendererType = SDL.AcceleratedRenderer }
     SDL.rendererLogicalSize renderer SDL.$= Just (SDL.V2 720 480)

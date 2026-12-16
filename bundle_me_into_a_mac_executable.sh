@@ -14,7 +14,17 @@ ARCHIVE="MonadAdvance-${VERSION}-macos-$(uname -m).zip"
 echo "==> Cleaning previous build artifacts"
 rm -rf -- "${APP:?}" "${ARCHIVE:?}"
 
-mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Frameworks"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Frameworks" "$APP/Contents/Resources"
+
+echo "==> Building macOS .icns icon"
+mkdir -p icon.iconset
+for sz in 16 32 64 128 256 512; do
+  sips -z $sz $sz assets/icon_1024.png --out "icon.iconset/icon_${sz}x${sz}.png" >/dev/null
+  dbl=$((sz * 2))
+  sips -z $dbl $dbl assets/icon_1024.png --out "icon.iconset/icon_${sz}x${sz}@2x.png" >/dev/null
+done
+iconutil -c icns icon.iconset -o "$APP/Contents/Resources/MonadAdvance.icns"
+rm -rf icon.iconset
 
 echo "==> Building Haskell binary"
 cabal build -O2 exe:monadadvance 2>&1 | sed 's/^/    /'
@@ -53,6 +63,8 @@ cat <<EOF > "$APP/Contents/Info.plist"
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+  <key>CFBundleIconFile</key>
+  <string>MonadAdvance</string>
   <key>CFBundleExecutable</key>
   <string>${APP_EXEC}</string>
   <key>CFBundleIdentifier</key>

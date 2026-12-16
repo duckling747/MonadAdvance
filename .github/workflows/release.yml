@@ -31,11 +31,19 @@ jobs:
             mingw-w64-ucrt-x86_64-ntldd
 
       - name: Setup GHC & Cabal
+        id: setup-haskell
         uses: haskell-actions/setup@v2
         with:
           ghc-version: '9.14.1'
           cabal-version: 'latest'
-          enable-cache: true
+
+      - name: Cache Cabal Store
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.setup-haskell.outputs.cabal-store }}
+          key: ${{ runner.os }}-ghc-${{ steps.setup-haskell.outputs.ghc-version }}-${{ hashFiles('**/*.cabal', '**/cabal.project*') }}
+          restore-keys: |
+            ${{ runner.os }}-ghc-${{ steps.setup-haskell.outputs.ghc-version }}-
 
       - name: Build & Package Windows x86_64
         run: |
@@ -48,7 +56,9 @@ jobs:
           mkdir -p dist-win
           cp "$(cabal list-bin -O2 exe:monadadvance)" dist-win/MonadAdvance.exe
           GHC_MINGW="$(dirname "$(which ghc)")/../mingw/bin"
-          PATH="$MSYS_PREFIX/bin:$GHC_MINGW:$PATH" ntldd -R dist-win/MonadAdvance.exe | grep -ivE "windows|system32|not found" | awk '{print $3}' | xargs -r cygpath -u | sort -u | xargs -r -I{} cp -v {} dist-win/
+          PATH="$MSYS_PREFIX/bin:$GHC_MINGW:$PATH" ntldd -R dist-win/MonadAdvance.exe | grep -ivE "windows|system32|not found" | awk '{print $3}' | tr -d '\r' | xargs -d '\n' -r cygpath -u | sort -u | xargs -r -I{} cp -v {} dist-win/
+          cp -v "$MSYS_PREFIX/bin/SDL3.dll" dist-win/
+          PATH="$MSYS_PREFIX/bin:$GHC_MINGW:$PATH" ntldd -R dist-win/SDL3.dll | grep -ivE "windows|system32|not found" | awk '{print $3}' | tr -d '\r' | xargs -d '\n' -r cygpath -u | sort -u | xargs -r -I{} cp -vn {} dist-win/
           ls -la dist-win/
           cp README.md LICENSE dist-win/
 
@@ -66,11 +76,19 @@ jobs:
         run: brew install sdl2 dylibbundler
 
       - name: Setup GHC & Cabal
+        id: setup-haskell
         uses: haskell-actions/setup@v2
         with:
           ghc-version: '9.14.1'
           cabal-version: 'latest'
-          enable-cache: true
+
+      - name: Cache Cabal Store
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.setup-haskell.outputs.cabal-store }}
+          key: ${{ runner.os }}-ghc-${{ steps.setup-haskell.outputs.ghc-version }}-${{ hashFiles('**/*.cabal', '**/cabal.project*') }}
+          restore-keys: |
+            ${{ runner.os }}-ghc-${{ steps.setup-haskell.outputs.ghc-version }}-
 
       - name: Test & Bundle MonadAdvance.app
         run: |

@@ -43,43 +43,7 @@ jobs:
           cabal update
           cabal build -O2 exe:monadadvance --extra-include-dirs="$MSYS_PREFIX/include" --extra-lib-dirs="$MSYS_PREFIX/lib"
           mkdir -p dist-win
-          cp "$(cabal list-bin -O2 exe:monadadvance)" dist-win/monadadvance-core.exe
-          cat << 'WINC' > launcher_win.c
-          #include <windows.h>
-          #include <commdlg.h>
-          #include <stdio.h>
-          int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmdLine, int nShow) {
-              char romPath[MAX_PATH] = {0};
-              if (__argc > 1 && __argv[1][0] != '\0') {
-                  snprintf(romPath, MAX_PATH, "%s", __argv[1]);
-              } else {
-                  OPENFILENAMEA ofn = {0};
-                  ofn.lStructSize = sizeof(ofn);
-                  ofn.lpstrFilter = "Game Boy Advance ROM (*.gba)\0*.gba\0All Files (*.*)\0*.*\0";
-                  ofn.lpstrFile = romPath;
-                  ofn.nMaxFile = MAX_PATH;
-                  ofn.lpstrTitle = "Select a Game Boy Advance ROM (.gba)";
-                  ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
-                  if (!GetOpenFileNameA(&ofn)) return 0;
-              }
-              char exeDir[MAX_PATH] = {0};
-              GetModuleFileNameA(NULL, exeDir, MAX_PATH);
-              char *slash = strrchr(exeDir, '\\');
-              if (slash) *slash = '\0';
-              char cmd[MAX_PATH * 2 + 64];
-              snprintf(cmd, sizeof(cmd), "\"%s\\monadadvance-core.exe\" \"%s\"", exeDir, romPath);
-              STARTUPINFOA si = {0};
-              PROCESS_INFORMATION pi = {0};
-              si.cb = sizeof(si);
-              if (CreateProcessA(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
-                  WaitForSingleObject(pi.hProcess, INFINITE);
-                  CloseHandle(pi.hProcess);
-                  CloseHandle(pi.hThread);
-              }
-              return 0;
-          }
-          WINC
-          gcc -O2 -mwindows launcher_win.c -lcomdlg32 -o dist-win/MonadAdvance.exe
+          cp "$(cabal list-bin -O2 exe:monadadvance)" dist-win/MonadAdvance.exe
           cp "$MSYS_PREFIX/bin/SDL2.dll" dist-win/
           for dll in SDL3.dll libwinpthread-1.dll libgcc_s_seh-1.dll libstdc++-6.dll; do
             [ -f "$MSYS_PREFIX/bin/$dll" ] && cp "$MSYS_PREFIX/bin/$dll" dist-win/

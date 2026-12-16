@@ -2,30 +2,33 @@
 
 module Main (main) where
 
-
 import Cartridge (Cartridge(..), SensorType(..), loadCartridge)
-import CPU.Core (newCPU, stepCPU)
+import CPU.Core (CPU, newCPU, stepCPU)
+import Control.Exception (SomeException, catch)
+import Control.Monad (when, void)
 import Data.Bits ((.&.), (.|.), clearBit, complement, setBit, shiftL, shiftR, testBit)
 import Data.ByteString.Unsafe (unsafePackCStringLen)
-import Foreign.Marshal.Alloc (mallocBytes, free)
-import Control.Monad (when, void)
 import Data.IORef (IORef, newIORef, readIORef, writeIORef)
+import Data.Text qualified as T
 import Data.Vector.Storable.Mutable qualified as SMV
 import Data.Vector.Unboxed qualified as UV
 import Data.Vector.Unboxed.Mutable qualified as MV
 import Data.Word (Word8, Word16, Word32)
+import Foreign.C.String (peekCString)
+import Foreign.Marshal.Alloc (mallocBytes, free)
 import Foreign.Marshal.Utils (with)
-import Foreign.Storable (pokeElemOff)
 import Foreign.Ptr (Ptr, castPtr, nullFunPtr, nullPtr)
-import Memory.Bus (readScalarInt, writeScalarInt)
-import Memory.Bus (halted, Bus(..), loadSaveFile, newBus, raiseIrqFlag, writeSaveFile, stepTimers)
+import Foreign.Storable (pokeElemOff)
+import Graphics.UI.TinyFileDialogs (openFileDialog)
+import Memory.Bus (Bus(..), loadSaveFile, newBus, raiseIrqFlag, readScalarInt, stepTimers, writeSaveFile, writeScalarInt)
 import PPU.PPU (beginScanline, enterHBlank)
-import PPU.Render (newRenderBuffers)
+import PPU.Render (RenderBuffers, newRenderBuffers)
 import SDL qualified
 import SDL.Raw.Audio qualified as RawAudio
 import SDL.Raw.Enum qualified as RawEnum
 import SDL.Raw.Types qualified as RawTypes
 import System.Environment (getArgs)
+import UI (Rect(..), UiInput(..), drawButton, drawPanel, drawText)
 
 {-# NOINLINE sqrtLut #-}
 sqrtLut :: UV.Vector Word32
@@ -38,25 +41,55 @@ joypadKeys =
     , (SDL.ScancodeS, 8), (SDL.ScancodeA, 9)
     ]
 
+data EmuSession = EmuSession
+    { sessSavPath :: !FilePath
+    , sessCart    :: !Cartridge
+    , sessBus     :: !Bus
+    , sessCpu     :: !CPU
+    }
+
 main :: IO ()
 main = do
     args <- getArgs
-    case args of
-        [romPath] -> do
-            result <- loadCartridge romPath
-            case result of
-                Left err   -> putStrLn ("Error: " <> err)
-                Right cart -> runSdlEmulator (savPathFor romPath) cart
-        _ -> putStrLn "Usage: cabal run monadadvance -- <path-to-rom.gba>"
+    let initialRom = case args of
+            (p:_) | take 5 p /= "-psn_" -> Just p
+            _                           -> Nothing
+    runEmulatorApp initialRom
 
 savPathFor :: FilePath -> FilePath
 savPathFor path
     | reverse (take 4 (reverse path)) == ".gba" = take (length path - 4) path <> ".sav"
     | otherwise = path <> ".sav"
 
-runSdlEmulator :: FilePath -> Cartridge -> IO ()
-runSdlEmulator savPath cart = do
+startSession :: FilePath -> IO (Either String EmuSession)
+startSession romPath = do
+    res <- loadCartridge romPath
+        `catch` (\(e :: SomeException) -> pure (Left (show e)))
+    case res of
+        Left err -> pure (Left err)
+        Right cart -> do
+            let savPath = savPathFor romPath
+            bus <- newBus cart
+            loadSaveFile bus savPath
+            cpu <- newCPU cart
+            pure (Right (EmuSession savPath cart bus cpu))
+
+pickRomFile :: IO (Maybe FilePath)
+pickRomFile = do
+    mFiles <- openFileDialog
+        "Open Game Boy Advance ROM"
+        ""
+        ["*.gba", "*.GBA"]
+        "Game Boy Advance ROMs (*.gba)"
+        False
+    pure $ case mFiles of
+        Just (f:_) -> Just (T.unpack f)
+        _          -> Nothing
+
+runEmulatorApp :: Maybe FilePath -> IO ()
+runEmulatorApp initialRomPath = do
     SDL.initialize [SDL.InitVideo, SDL.InitAudio]
+
     let desiredSpec = RawTypes.AudioSpec
             { RawTypes.audioSpecFreq     = 48000
             , RawTypes.audioSpecFormat   = RawEnum.SDL_AUDIO_F32LSB
@@ -69,15 +102,19 @@ runSdlEmulator savPath cart = do
             }
     audioDev <- with desiredSpec $ \specPtr ->
         RawAudio.openAudioDevice nullPtr 0 specPtr nullPtr 0
-    putStrLn ("SDL2 Audio Device ID: " <> show audioDev)
     when (audioDev > 0) $
         RawAudio.pauseAudioDevice audioDev 0
 
     window <- SDL.createWindow
         "MonadAdvance"
-        SDL.defaultWindow { SDL.windowInitialSize = SDL.V2 720 480 }
+        SDL.defaultWindow
+            { SDL.windowInitialSize = SDL.V2 720 480
+            , SDL.windowResizable   = True
+            }
     renderer <- SDL.createRenderer window (-1) SDL.defaultRenderer
         { SDL.rendererType = SDL.AcceleratedRenderer }
+    SDL.rendererLogicalSize renderer SDL.$= Just (SDL.V2 720 480)
+
     texture <- SDL.createTexture renderer SDL.ARGB8888 SDL.TextureAccessStreaming (SDL.V2 240 160)
     gridTex <- SDL.createTexture renderer SDL.ARGB8888 SDL.TextureAccessStatic (SDL.V2 720 480)
     SDL.textureBlendMode gridTex SDL.$= SDL.BlendAlphaBlend
@@ -98,166 +135,165 @@ runSdlEmulator savPath cart = do
     gridBytes <- unsafePackCStringLen (gridPtr, 720 * 480 * 4)
     SDL.updateTexture gridTex Nothing gridBytes (720 * 4)
     free gridPtr
-    showGridRef <- newIORef True
 
-    bus   <- newBus cart
-    loadSaveFile bus savPath
-    cpu   <- newCPU cart
-    fb    <- SMV.replicate (240 * 160) (0xFF000000 :: Word32)
-    prevFb <- SMV.replicate (240 * 160) 0
-    prevFb2 <- SMV.replicate (240 * 160) 0
-    rbufs <- newRenderBuffers
+    showGridRef <- newIORef True
+    sessionRef  <- newIORef Nothing
+    menuOpenRef <- newIORef True
+    statusRef   <- newIORef "DROP A .GBA FILE OR CLICK OPEN ROM"
+
+    let loadRomIntoSession :: FilePath -> IO ()
+        loadRomIntoSession path = do
+            oldSess <- readIORef sessionRef
+            case oldSess of
+                Just s  -> writeSaveFile (sessBus s) (sessSavPath s)
+                Nothing -> pure ()
+            res <- startSession path
+            case res of
+                Left err -> do
+                    writeIORef statusRef ("LOAD FAILED: " <> take 38 err)
+                    writeIORef menuOpenRef True
+                Right newSess -> do
+                    writeIORef sessionRef (Just newSess)
+                    writeIORef menuOpenRef False
+                    writeIORef statusRef ("LOADED: " <> gameTitle (sessCart newSess))
+                    SDL.windowTitle window SDL.$= ("MonadAdvance - " <> T.pack (gameTitle (sessCart newSess)))
+
+    case initialRomPath of
+        Just p  -> loadRomIntoSession p
+        Nothing -> pure ()
+
+    fb         <- SMV.replicate (240 * 160) (0xFF000000 :: Word32)
+    prevFb     <- SMV.replicate (240 * 160) 0
+    prevFb2    <- SMV.replicate (240 * 160) 0
+    rbufs      <- newRenderBuffers
     fbBytesPtr <- mallocBytes (240 * 160 * 4)
     fbBytes    <- unsafePackCStringLen (fbBytesPtr, 240 * 160 * 4)
 
-    let frameLoop :: Int -> IO ()
+    let extractDroppedFile :: SDL.Event -> IO (Maybe FilePath)
+        extractDroppedFile ev = case SDL.eventPayload ev of
+            SDL.DropEvent (SDL.DropEventData cstr) -> Just <$> peekCString cstr
+            _                                      -> pure Nothing
+
+        hasToggleMenu :: [SDL.Event] -> Bool
+        hasToggleMenu = any $ \ev -> case SDL.eventPayload ev of
+            SDL.KeyboardEvent ke ->
+                SDL.keyboardEventKeyMotion ke == SDL.Pressed
+                && not (SDL.keyboardEventRepeat ke)
+                && SDL.keysymScancode (SDL.keyboardEventKeysym ke) == SDL.ScancodeEscape
+            _ -> False
+
+        hasLeftClickRelease :: [SDL.Event] -> Bool
+        hasLeftClickRelease = any $ \ev -> case SDL.eventPayload ev of
+            SDL.MouseButtonEvent mbe ->
+                SDL.mouseButtonEventMotion mbe == SDL.Released
+                && SDL.mouseButtonEventButton mbe == SDL.ButtonLeft
+            _ -> False
+
+        frameLoop :: Int -> IO ()
         frameLoop frame = do
             frameStart <- SDL.ticks
-            let activeLoop !ln
-                    | ln >= 160 = pure ()
-                    | otherwise = do
-                        beginScanline cpu bus rbufs fb (fromIntegral ln)
-                        runLine True 1006
-                        enterHBlank cpu bus rbufs fb (fromIntegral ln)
-                        runLine False 226
-                        activeLoop (ln + 1)
-            activeLoop (0 :: Int)
-
             events <- SDL.pollEvents
             let quit = any (isQuitEvent . SDL.eventPayload) events
-            updateJoypad bus showGridRef events
 
-            let vblankLoop !ln
-                    | ln >= 228 = pure ()
-                    | otherwise = do
-                        beginScanline cpu bus rbufs fb (fromIntegral ln)
-                        runLine False 960
-                        enterHBlank cpu bus rbufs fb (fromIntegral ln)
-                        runLine False 272
-                        vblankLoop (ln + 1)
-            vblankLoop (160 :: Int)
+            dropped <- concatMap maybeToList <$> mapM extractDroppedFile events
+            case dropped of
+                (path:_) -> loadRomIntoSession path
+                []       -> pure ()
 
-            dirty <- readIORef (saveDirty bus)
-            when (dirty > 0) $
-                if dirty == 1
-                    then writeIORef (saveDirty bus) 0 >> writeSaveFile bus savPath
-                    else writeIORef (saveDirty bus) (dirty - 1)
+            mSess <- readIORef sessionRef
+            case mSess of
+                Just _ | hasToggleMenu events -> do
+                    cur <- readIORef menuOpenRef
+                    writeIORef menuOpenRef (not cur)
+                _ -> pure ()
 
-            -- Neuro-perceptual 3-frame contrast-masked Gamma 2.0 temporal filter
-            let countChanged !i !acc
-                    | i >= 38400 = pure acc
-                    | otherwise = do
-                        c <- SMV.unsafeRead fb i
-                        p <- SMV.unsafeRead prevFb i
-                        countChanged (i + 16) (if c /= p then acc + 1 else acc)
-            changedSamples <- countChanged 0 (0 :: Int)
-            let !isPanning = changedSamples > 360
+            menuOpen <- readIORef menuOpenRef
+            mSessNow <- readIORef sessionRef
 
-            let perceptualBlend !idx
-                    | idx == 38400 = pure ()
-                    | otherwise = do
-                        cur   <- SMV.unsafeRead fb idx
-                        prev1 <- SMV.unsafeRead prevFb idx
-                        prev2 <- SMV.unsafeRead prevFb2 idx
-                        SMV.unsafeWrite prevFb2 idx prev1
-                        SMV.unsafeWrite prevFb idx cur
-                        let !outPx
-                                | cur == prev1 && prev1 == prev2 = cur
-                                | otherwise =
-                                    let !cR  = fromIntegral ((cur   `shiftR` 16) .&. 0xFF) :: Int
-                                        !cG  = fromIntegral ((cur   `shiftR` 8)  .&. 0xFF) :: Int
-                                        !cB  = fromIntegral (cur   .&. 0xFF) :: Int
-                                        !p1R = fromIntegral ((prev1 `shiftR` 16) .&. 0xFF) :: Int
-                                        !p1G = fromIntegral ((prev1 `shiftR` 8)  .&. 0xFF) :: Int
-                                        !p1B = fromIntegral (prev1 .&. 0xFF) :: Int
-                                        !p2R = fromIntegral ((prev2 `shiftR` 16) .&. 0xFF) :: Int
-                                        !p2G = fromIntegral ((prev2 `shiftR` 8)  .&. 0xFF) :: Int
-                                        !p2B = fromIntegral (prev2 .&. 0xFF) :: Int
-                                        !diff = abs (cR - p1R) + abs (cG - p1G) + abs (cB - p1B)
-                                        !(# w0, w1, w2 #)
-                                            | isPanning  = (# 14, 2, 0 #)
-                                            | diff > 180 = (# 8, 8, 0 #)
-                                            | otherwise  = (# 6, 7, 3 #)
-                                        !oR = UV.unsafeIndex sqrtLut (((cR * cR * w0 + p1R * p1R * w1 + p2R * p2R * w2) + 8) `shiftR` 4)
-                                        !oG = UV.unsafeIndex sqrtLut (((cG * cG * w0 + p1G * p1G * w1 + p2G * p2G * w2) + 8) `shiftR` 4)
-                                        !oB = UV.unsafeIndex sqrtLut (((cB * cB * w0 + p1B * p1B * w1 + p2B * p2B * w2) + 8) `shiftR` 4)
-                                    in 0xFF000000 .|. (oR `shiftL` 16) .|. (oG `shiftL` 8) .|. oB
-                        pokeElemOff (castPtr fbBytesPtr :: Ptr Word32) idx outPx
-                        perceptualBlend (idx + 1)
-            perceptualBlend 0
-            SDL.updateTexture texture Nothing fbBytes (240 * 4)
+            SDL.rendererDrawColor renderer SDL.$= SDL.V4 20 18 32 255
             SDL.clear renderer
-            SDL.copy renderer texture Nothing Nothing
-            showGrid <- readIORef showGridRef
-            when showGrid $
-                SDL.copy renderer gridTex Nothing Nothing
+
+            case mSessNow of
+                Just EmuSession{..} -> do
+                    when (not menuOpen) $
+                        stepEmulatorFrame sessCpu sessBus sessSavPath rbufs fb prevFb prevFb2 fbBytesPtr showGridRef events
+                    SDL.updateTexture texture Nothing fbBytes (240 * 4)
+                    SDL.copy renderer texture Nothing Nothing
+                    showGrid <- readIORef showGridRef
+                    when showGrid $
+                        SDL.copy renderer gridTex Nothing Nothing
+                Nothing -> pure ()
+
+            let showOverlay = menuOpen || case mSessNow of { Nothing -> True; Just _ -> False }
+            when showOverlay $ do
+                SDL.P (SDL.V2 mx my) <- SDL.getAbsoluteMouseLocation
+                mouseBtns <- SDL.getMouseButtons
+                let inp = UiInput
+                        { uiMouseX    = mx
+                        , uiMouseY    = my
+                        , uiMouseDown = mouseBtns SDL.ButtonLeft
+                        , uiClicked   = hasLeftClickRelease events
+                        }
+                    panel = Rect 90 95 540 290
+                drawPanel renderer panel "MONADADVANCE"
+
+                statusMsg <- readIORef statusRef
+                drawText renderer 114 146 1 (SDL.V4 210 205 240 255) statusMsg
+
+                openClicked <- drawButton renderer inp (Rect 114 182 230 44) "OPEN ROM..."
+                when openClicked $ do
+                    mPath <- pickRomFile
+                    case mPath of
+                        Just p  -> loadRomIntoSession p
+                        Nothing -> pure ()
+
+                case mSessNow of
+                    Just _ -> do
+                        resumeClicked <- drawButton renderer inp (Rect 364 182 230 44) "RESUME (ESC)"
+                        when resumeClicked $
+                            writeIORef menuOpenRef False
+                    Nothing -> pure ()
+
+                drawText renderer 114 256 1 (SDL.V4 165 160 195 255) "CONTROLS: Z=A  X=B  ENTER=START  BACKSPACE=SELECT"
+                drawText renderer 114 278 1 (SDL.V4 165 160 195 255) "          A/S=L/R   G=GRID   ESC=MENU"
+                drawText renderer 114 316 1 (SDL.V4 130 125 160 255) "TIP: DRAG AND DROP ANY .GBA FILE ONTO THIS WINDOW"
+
             SDL.present renderer
 
-            -- Drain audio samples strictly every frame (zero-copy Storable buffer)
-            sampleCount <- readIORef (audioBufLen bus)
-            writeIORef (audioBufLen bus) 0
-
-            if audioDev > 0
-                then do
-                    when (sampleCount > 0) $
-                        SMV.unsafeWith (audioBuf bus) $ \ptr ->
-                            void $ RawAudio.queueAudio audioDev (castPtr ptr) (fromIntegral (sampleCount * 4))
-                    -- Dynamic Rate Control (DRC): steer audio resampling ratio to lock 59.73 Hz GBA to 48 kHz DAC
-                    writeIORef (audioRateNum bus) 375
-                    let syncLoop = do
-                            q <- RawAudio.getQueuedAudioSize audioDev
-                            when (q > 32768) $ do
-                                SDL.delay 1
-                                syncLoop
-                    syncLoop
-                else do
-                    frameEnd <- SDL.ticks
-                    let elapsed = frameEnd - frameStart
-                    when (elapsed < 16) $
-                        SDL.delay (16 - elapsed)
+            case (mSessNow, menuOpen) of
+                (Just EmuSession{..}, False) -> do
+                    sampleCount <- readIORef (audioBufLen sessBus)
+                    writeIORef (audioBufLen sessBus) 0
+                    if audioDev > 0
+                        then do
+                            when (sampleCount > 0) $
+                                SMV.unsafeWith (audioBuf sessBus) $ \ptr ->
+                                    void $ RawAudio.queueAudio audioDev (castPtr ptr) (fromIntegral (sampleCount * 4))
+                            writeIORef (audioRateNum sessBus) 375
+                            let syncLoop = do
+                                    q <- RawAudio.getQueuedAudioSize audioDev
+                                    when (q > 32768) $ do
+                                        SDL.delay 1
+                                        syncLoop
+                            syncLoop
+                        else cap60Fps frameStart
+                _ -> cap60Fps frameStart
 
             if quit then pure () else frameLoop (frame + 1)
 
-        runLine :: Bool -> Int -> IO ()
-        runLine isDraw totalCycles = go totalCycles 0
-          where
-            go remaining acc
-                | remaining <= 0 =
-                    when (acc > 0) $ void $ stepTimers bus (fromIntegral acc)
-                | otherwise = do
-                    stalls <- readScalarInt (busScalars bus) 11
-                    if stalls > 0
-                        then do
-                            let takeStall = min remaining stalls
-                                acc'      = acc + takeStall
-                            writeScalarInt (busScalars bus) 11 (stalls - takeStall)
-                            if acc' >= 16
-                                then do
-                                    _ <- stepTimers bus (fromIntegral acc')
-                                    go (remaining - takeStall) 0
-                                else go (remaining - takeStall) acc'
-                        else do
-                            isHalted <- (/= 0) <$> readScalarInt (busScalars bus) 27
-                            if isHalted
-                                then void $ stepTimers bus (fromIntegral (acc + remaining))
-                                else do
-                                    when isDraw $ writeScalarInt (busScalars bus) 13 (totalCycles - remaining)
-                                    stepCPU cpu bus
-                                    okInt <- readScalarInt (busScalars bus) 14
-                                    cycles <- readScalarInt (busScalars bus) 15
-                                    if okInt == 0
-                                        then when (acc > 0) $ void $ stepTimers bus (fromIntegral acc)
-                                        else do
-                                            let used = max 1 cycles
-                                                acc' = acc + used
-                                            if acc' >= 16
-                                                then do
-                                                    _ <- stepTimers bus (fromIntegral acc')
-                                                    go (remaining - used) 0
-                                                else go (remaining - used) acc'
+        cap60Fps frameStart = do
+            frameEnd <- SDL.ticks
+            let elapsed = frameEnd - frameStart
+            when (elapsed < 16) $
+                SDL.delay (16 - elapsed)
 
     frameLoop 0
-    writeSaveFile bus savPath
+
+    finalSess <- readIORef sessionRef
+    case finalSess of
+        Just EmuSession{..} -> writeSaveFile sessBus sessSavPath
+        Nothing             -> pure ()
+
     SDL.destroyTexture gridTex
     SDL.destroyTexture texture
     SDL.destroyRenderer renderer
@@ -265,11 +301,127 @@ runSdlEmulator savPath cart = do
     free fbBytesPtr
     SDL.quit
 
+maybeToList :: Maybe a -> [a]
+maybeToList (Just x) = [x]
+maybeToList Nothing  = []
+
+stepEmulatorFrame
+    :: CPU -> Bus -> FilePath -> RenderBuffers
+    -> SMV.IOVector Word32 -> SMV.IOVector Word32 -> SMV.IOVector Word32
+    -> Ptr a -> IORef Bool -> [SDL.Event] -> IO ()
+stepEmulatorFrame cpu bus savPath rbufs fb prevFb prevFb2 fbBytesPtr showGridRef events = do
+    let activeLoop !ln
+            | ln >= 160 = pure ()
+            | otherwise = do
+                beginScanline cpu bus rbufs fb (fromIntegral ln)
+                runLine True 1006
+                enterHBlank cpu bus rbufs fb (fromIntegral ln)
+                runLine False 226
+                activeLoop (ln + 1)
+    activeLoop (0 :: Int)
+
+    updateJoypad bus showGridRef events
+
+    let vblankLoop !ln
+            | ln >= 228 = pure ()
+            | otherwise = do
+                beginScanline cpu bus rbufs fb (fromIntegral ln)
+                runLine False 960
+                enterHBlank cpu bus rbufs fb (fromIntegral ln)
+                runLine False 272
+                vblankLoop (ln + 1)
+    vblankLoop (160 :: Int)
+
+    dirty <- readIORef (saveDirty bus)
+    when (dirty > 0) $
+        if dirty == 1
+            then writeIORef (saveDirty bus) 0 >> writeSaveFile bus savPath
+            else writeIORef (saveDirty bus) (dirty - 1)
+
+    let countChanged !i !acc
+            | i >= 38400 = pure acc
+            | otherwise = do
+                c <- SMV.unsafeRead fb i
+                p <- SMV.unsafeRead prevFb i
+                countChanged (i + 16) (if c /= p then acc + 1 else acc)
+    changedSamples <- countChanged 0 (0 :: Int)
+    let !isPanning = changedSamples > 360
+
+    let perceptualBlend !idx
+            | idx == 38400 = pure ()
+            | otherwise = do
+                cur   <- SMV.unsafeRead fb idx
+                prev1 <- SMV.unsafeRead prevFb idx
+                prev2 <- SMV.unsafeRead prevFb2 idx
+                SMV.unsafeWrite prevFb2 idx prev1
+                SMV.unsafeWrite prevFb idx cur
+                let !outPx
+                        | cur == prev1 && prev1 == prev2 = cur
+                        | otherwise =
+                            let !cR  = fromIntegral ((cur   `shiftR` 16) .&. 0xFF) :: Int
+                                !cG  = fromIntegral ((cur   `shiftR` 8)  .&. 0xFF) :: Int
+                                !cB  = fromIntegral (cur   .&. 0xFF) :: Int
+                                !p1R = fromIntegral ((prev1 `shiftR` 16) .&. 0xFF) :: Int
+                                !p1G = fromIntegral ((prev1 `shiftR` 8)  .&. 0xFF) :: Int
+                                !p1B = fromIntegral (prev1 .&. 0xFF) :: Int
+                                !p2R = fromIntegral ((prev2 `shiftR` 16) .&. 0xFF) :: Int
+                                !p2G = fromIntegral ((prev2 `shiftR` 8)  .&. 0xFF) :: Int
+                                !p2B = fromIntegral (prev2 .&. 0xFF) :: Int
+                                !diff = abs (cR - p1R) + abs (cG - p1G) + abs (cB - p1B)
+                                !(# w0, w1, w2 #)
+                                    | isPanning  = (# 14, 2, 0 #)
+                                    | diff > 180 = (# 8, 8, 0 #)
+                                    | otherwise  = (# 6, 7, 3 #)
+                                !oR = UV.unsafeIndex sqrtLut (((cR * cR * w0 + p1R * p1R * w1 + p2R * p2R * w2) + 8) `shiftR` 4)
+                                !oG = UV.unsafeIndex sqrtLut (((cG * cG * w0 + p1G * p1G * w1 + p2G * p2G * w2) + 8) `shiftR` 4)
+                                !oB = UV.unsafeIndex sqrtLut (((cB * cB * w0 + p1B * p1B * w1 + p2B * p2B * w2) + 8) `shiftR` 4)
+                            in 0xFF000000 .|. (oR `shiftL` 16) .|. (oG `shiftL` 8) .|. oB
+                pokeElemOff (castPtr fbBytesPtr :: Ptr Word32) idx outPx
+                perceptualBlend (idx + 1)
+    perceptualBlend 0
+  where
+    runLine :: Bool -> Int -> IO ()
+    runLine isDraw totalCycles = go totalCycles 0
+      where
+        go remaining acc
+            | remaining <= 0 =
+                when (acc > 0) $ void $ stepTimers bus (fromIntegral acc)
+            | otherwise = do
+                stalls <- readScalarInt (busScalars bus) 11
+                if stalls > 0
+                    then do
+                        let takeStall = min remaining stalls
+                            acc'      = acc + takeStall
+                        writeScalarInt (busScalars bus) 11 (stalls - takeStall)
+                        if acc' >= 16
+                            then do
+                                _ <- stepTimers bus (fromIntegral acc')
+                                go (remaining - takeStall) 0
+                            else go (remaining - takeStall) acc'
+                    else do
+                        isHalted <- (/= 0) <$> readScalarInt (busScalars bus) 27
+                        if isHalted
+                            then void $ stepTimers bus (fromIntegral (acc + remaining))
+                            else do
+                                when isDraw $ writeScalarInt (busScalars bus) 13 (totalCycles - remaining)
+                                stepCPU cpu bus
+                                okInt <- readScalarInt (busScalars bus) 14
+                                cycles <- readScalarInt (busScalars bus) 15
+                                if okInt == 0
+                                    then when (acc > 0) $ void $ stepTimers bus (fromIntegral acc)
+                                    else do
+                                        let used = max 1 cycles
+                                            acc' = acc + used
+                                        if acc' >= 16
+                                            then do
+                                                _ <- stepTimers bus (fromIntegral acc')
+                                                go (remaining - used) 0
+                                            else go (remaining - used) acc'
+
 isQuitEvent :: SDL.EventPayload -> Bool
 isQuitEvent SDL.QuitEvent = True
 isQuitEvent _             = False
 
--- | Poll live keyboard state + latch any KeyDown events from this frame so fast taps never drop.
 updateJoypad :: Bus -> IORef Bool -> [SDL.Event] -> IO ()
 updateJoypad Bus{..} showGridRef events = do
     keyState <- SDL.getKeyboardState

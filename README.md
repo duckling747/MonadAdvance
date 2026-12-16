@@ -26,6 +26,7 @@ A full-speed Game Boy Advance (`AGB-001`) emulator written in pure Haskell with 
 | **Select** | `Backspace` |
 | **D-Pad** | Arrow Keys |
 | **Toggle LCD Grid** | `G` |
+| **Toggle Menu / Pause** | `Esc` |
 
 ### Cartridge Sensors (Auto-Detected)
 
@@ -43,6 +44,19 @@ Requires GHC and `cabal-install` with `SDL2` installed on your system:
 cabal build -O2
 cabal run monadadvance -- path/to/rom.gba
 ```
+
+## Usage
+
+Launch **MonadAdvance** directly (double-clicking the executable file or running `cabal run monadadvance`), or pass a `.gba` file on the command line:
+
+```bash
+MonadAdvance path/to/rom.gba
+```
+
+- **Loading a ROM:** Drag and drop any `.gba` file directly onto the window, or click **OPEN ROM...** in the menu overlay.
+- **In-Game Menu (`Esc`):** Press `Esc` at any time while a game is running to pause emulation and toggle the overlay menu, allowing you to swap ROMs or resume play.
+- **Saves:** Save data (`.sav`) is automatically loaded from and written next to your `.gba` file.
+- **Linux / FreeBSD File Dialog Note:** The **OPEN ROM...** button relies on `tinyfiledialogs`, which requires `zenity` or `kdialog` to be installed on X11/Wayland desktops. If clicking **OPEN ROM...** does nothing on a minimal setup, either drag and drop your `.gba` file onto the window or pass the ROM path as a command-line argument.
 
 ## Disclaimer
 

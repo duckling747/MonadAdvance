@@ -27,6 +27,8 @@ jobs:
           install: >-
             mingw-w64-ucrt-x86_64-pkg-config
             mingw-w64-ucrt-x86_64-SDL2
+            mingw-w64-ucrt-x86_64-SDL3
+            mingw-w64-ucrt-x86_64-ntldd
 
       - name: Setup GHC & Cabal
         uses: haskell-actions/setup@v2
@@ -44,10 +46,9 @@ jobs:
           cabal build -O2 exe:monadadvance --extra-include-dirs="$MSYS_PREFIX/include" --extra-lib-dirs="$MSYS_PREFIX/lib" --ghc-options="$PWD/assets/monadadvance_res.o"
           mkdir -p dist-win
           cp "$(cabal list-bin -O2 exe:monadadvance)" dist-win/MonadAdvance.exe
-          cp "$MSYS_PREFIX/bin/SDL2.dll" dist-win/
-          for dll in SDL3.dll libwinpthread-1.dll libgcc_s_seh-1.dll libstdc++-6.dll; do
-            [ -f "$MSYS_PREFIX/bin/$dll" ] && cp "$MSYS_PREFIX/bin/$dll" dist-win/
-          done
+          GHC_MINGW="$(dirname "$(which ghc)")/../mingw/bin"
+          PATH="$MSYS_PREFIX/bin:$GHC_MINGW:$PATH" ntldd -R dist-win/MonadAdvance.exe | grep -ivE "windows|system32|not found" | awk '{print $3}' | xargs -r cygpath -u | sort -u | xargs -r -I{} cp -v {} dist-win/
+          ls -la dist-win/
           cp README.md LICENSE dist-win/
 
       - uses: actions/upload-artifact@v5

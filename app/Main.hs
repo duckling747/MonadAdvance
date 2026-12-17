@@ -16,11 +16,11 @@ import Data.Text qualified as T
 import Data.Vector.Storable.Mutable qualified as SMV
 import Data.Vector.Unboxed qualified as UV
 import Data.Vector.Unboxed.Mutable qualified as MV
-import Data.Word (Word8, Word16, Word32)
+import Data.Word (Word8, Word16, Word32, Word64)
 import Foreign.C.String (peekCString)
 import Foreign.Marshal.Alloc (mallocBytes, free)
-import Foreign.Marshal.Utils (with)
-import Foreign.Ptr (Ptr, castPtr, nullFunPtr, nullPtr)
+import Foreign.Marshal.Utils (copyBytes, with)
+import Foreign.Ptr (Ptr, castPtr, nullFunPtr, nullPtr, plusPtr)
 import Foreign.Storable (pokeElemOff)
 import Memory.Bus (Bus(..), loadSaveFile, newBus, raiseIrqFlag, readScalarInt, stepTimers, writeSaveFile, writeScalarInt, writeScalarW64)
 import PPU.PPU (beginScanline, enterHBlank)
@@ -29,6 +29,7 @@ import SDL qualified
 import SDL.Raw.Audio qualified as RawAudio
 import SDL.Raw.Enum qualified as RawEnum
 import SDL.Raw.Types qualified as RawTypes
+import SDL.Raw.Timer qualified as RawTimer
 import Foreign.C.String (withCString)
 import System.Environment (getArgs)
 import UI (Rect(..), UiInput(..), drawButton, drawFileDialog, drawPanel, drawText, initFileDialog)
@@ -173,8 +174,9 @@ runEmulatorApp initialRomPath = do
     SDL.updateTexture gridTex Nothing gridBytes (720 * 4)
     free gridPtr
 
-    showGridRef <- newIORef True
-    sessionRef  <- newIORef Nothing
+    showGridRef    <- newIORef True
+    forceUploadRef <- newIORef True
+    sessionRef     <- newIORef Nothing
     menuOpenRef   <- newIORef True
     fileDialogRef <- newIORef Nothing
     statusRef   <- newIORef "DROP A .GBA FILE OR CLICK OPEN ROM"
@@ -191,6 +193,7 @@ runEmulatorApp initialRomPath = do
                     writeIORef statusRef ("LOAD FAILED: " <> take 38 err)
                     writeIORef menuOpenRef True
                 Right newSess -> do
+                    writeIORef forceUploadRef True
                     writeIORef sessionRef (Just newSess)
                     writeIORef menuOpenRef False
                     writeIORef statusRef ("LOADED: " <> gameTitle (sessCart newSess))
@@ -203,6 +206,7 @@ runEmulatorApp initialRomPath = do
     fb         <- SMV.replicate (240 * 160) (0xFF000000 :: Word32)
     prevFb     <- SMV.replicate (240 * 160) 0
     prevFb2    <- SMV.replicate (240 * 160) 0
+    outFb      <- SMV.replicate (240 * 160) (0xFF000000 :: Word32)
     rbufs      <- newRenderBuffers
 
     let extractDroppedFile :: SDL.Event -> IO (Maybe FilePath)
@@ -225,9 +229,8 @@ runEmulatorApp initialRomPath = do
                 && SDL.mouseButtonEventButton mbe == SDL.ButtonLeft
             _ -> False
 
-        frameLoop :: Int -> IO ()
-        frameLoop frame = do
-            frameStart <- SDL.ticks
+        frameLoop :: Int -> Word64 -> Word64 -> IO ()
+        frameLoop _frame perfFreq nextDeadline = do
             events <- SDL.pollEvents
             let quit = any (isQuitEvent . SDL.eventPayload) events
 
@@ -253,9 +256,27 @@ runEmulatorApp initialRomPath = do
             case mSessNow of
                 Just EmuSession{..} -> do
                     when (not menuOpen) $ do
-                        (texPtr, _pitch) <- SDL.lockTexture texture Nothing
-                        stepEmulatorFrame sessCpu sessBus sessSavPath rbufs fb prevFb prevFb2 texPtr showGridRef events
-                        SDL.unlockTexture texture
+                        dirtyFrame <- stepEmulatorFrame sessCpu sessBus sessSavPath rbufs fb prevFb prevFb2 outFb showGridRef events
+                        forceUp    <- readIORef forceUploadRef
+                        when (dirtyFrame || forceUp) $ do
+                            writeIORef forceUploadRef False
+                            (texPtr, pitch) <- SDL.lockTexture texture Nothing
+                            let !rowBytes   = 240 * 4 :: Int
+                                !pitchBytes = fromIntegral pitch :: Int
+                            SMV.unsafeWith outFb $ \srcPtr ->
+                                if pitchBytes == rowBytes
+                                    then copyBytes (castPtr texPtr) srcPtr (rowBytes * 160)
+                                    else
+                                        let copyRows !y
+                                                | y == 160 = pure ()
+                                                | otherwise = do
+                                                    copyBytes
+                                                        (castPtr texPtr `plusPtr` (y * pitchBytes))
+                                                        (srcPtr `plusPtr` (y * rowBytes))
+                                                        rowBytes
+                                                    copyRows (y + 1)
+                                        in copyRows 0
+                            SDL.unlockTexture texture
                     SDL.copy renderer texture Nothing Nothing
                     showGrid <- readIORef showGridRef
                     when showGrid $
@@ -339,27 +360,42 @@ runEmulatorApp initialRomPath = do
                                     void $ RawAudio.queueAudio audioDev (castPtr ptr) (fromIntegral (sampleCount * 4))
                             let syncLoop = do
                                     q <- RawAudio.getQueuedAudioSize audioDev
-                                    when (q > 16384) $ do
+                                    when (q > 24576) $ do
                                         SDL.delay 1
                                         syncLoop
                             syncLoop
                             qNow <- RawAudio.getQueuedAudioSize audioDev
-                            let !targetBytes = 12288 :: Int
+                            let !targetBytes = 16384 :: Int
                                 !errBytes    = fromIntegral qNow - targetBytes
-                                !adj         = max (-4) (min 4 (errBytes `div` 2048))
+                                !adj         = max (-6) (min 6 (errBytes `div` 2048))
                             writeScalarW64 (busScalars sessBus) 22 (fromIntegral (375 - adj))
-                        else cap60Fps frameStart
-                _ -> cap60Fps frameStart
+                            waitUntilDeadline perfFreq nextDeadline
+                        else waitUntilDeadline perfFreq nextDeadline
+                _ -> waitUntilDeadline perfFreq nextDeadline
 
-            if quit then pure () else frameLoop (frame + 1)
+            now <- RawTimer.getPerformanceCounter
+            let !stepTicks = (perfFreq * 4389) `div` 262144
+                !nextTarget =
+                    if now > nextDeadline + stepTicks * 2
+                        then now + stepTicks
+                        else nextDeadline + stepTicks
 
-        cap60Fps frameStart = do
-            frameEnd <- SDL.ticks
-            let elapsed = frameEnd - frameStart
-            when (elapsed < 16) $
-                SDL.delay (16 - elapsed)
+            if quit then pure () else frameLoop (_frame + 1) perfFreq nextTarget
 
-    frameLoop 0
+        waitUntilDeadline freq target = do
+            now <- RawTimer.getPerformanceCounter
+            when (now < target) $ do
+                let !remTicks = target - now
+                    !remMs    = (remTicks * 1000) `div` freq
+                if remMs > 2
+                    then do
+                        SDL.delay (fromIntegral (remMs - 1))
+                        waitUntilDeadline freq target
+                    else waitUntilDeadline freq target
+
+    perfFreq0 <- max 1 <$> RawTimer.getPerformanceFrequency
+    now0      <- RawTimer.getPerformanceCounter
+    frameLoop 0 perfFreq0 (now0 + (perfFreq0 * 4389) `div` 262144)
 
     finalSess <- readIORef sessionRef
     case finalSess of
@@ -380,8 +416,8 @@ maybeToList Nothing  = []
 stepEmulatorFrame
     :: CPU -> Bus -> FilePath -> RenderBuffers
     -> SMV.IOVector Word32 -> SMV.IOVector Word32 -> SMV.IOVector Word32
-    -> Ptr a -> IORef Bool -> [SDL.Event] -> IO ()
-stepEmulatorFrame cpu bus savPath rbufs fb prevFb prevFb2 fbBytesPtr showGridRef events = do
+    -> SMV.IOVector Word32 -> IORef Bool -> [SDL.Event] -> IO Bool
+stepEmulatorFrame cpu bus savPath rbufs fb prevFb prevFb2 outFb showGridRef events = do
     let activeLoop !ln
             | ln >= 160 = pure ()
             | otherwise = do
@@ -419,39 +455,40 @@ stepEmulatorFrame cpu bus savPath rbufs fb prevFb prevFb2 fbBytesPtr showGridRef
     changedSamples <- countChanged 0 (0 :: Int)
     let !isPanning = changedSamples > 360
 
-    let perceptualBlend !idx
-            | idx == 38400 = pure ()
+    let perceptualBlend !idx !anyDiff
+            | idx == 38400 = pure anyDiff
             | otherwise = do
                 cur   <- SMV.unsafeRead fb idx
                 prev1 <- SMV.unsafeRead prevFb idx
                 prev2 <- SMV.unsafeRead prevFb2 idx
-                let !outPx
-                        | cur == prev1 && prev1 == prev2 = cur
-                        | otherwise =
-                            let !cR  = fromIntegral ((cur   `shiftR` 16) .&. 0xFF) :: Int
-                                !cG  = fromIntegral ((cur   `shiftR` 8)  .&. 0xFF) :: Int
-                                !cB  = fromIntegral (cur   .&. 0xFF) :: Int
-                                !p1R = fromIntegral ((prev1 `shiftR` 16) .&. 0xFF) :: Int
-                                !p1G = fromIntegral ((prev1 `shiftR` 8)  .&. 0xFF) :: Int
-                                !p1B = fromIntegral (prev1 .&. 0xFF) :: Int
-                                !p2R = fromIntegral ((prev2 `shiftR` 16) .&. 0xFF) :: Int
-                                !p2G = fromIntegral ((prev2 `shiftR` 8)  .&. 0xFF) :: Int
-                                !p2B = fromIntegral (prev2 .&. 0xFF) :: Int
-                                !diff = abs (cR - p1R) + abs (cG - p1G) + abs (cB - p1B)
-                                !(# w0, w1, w2 #)
-                                    | isPanning  = (# 14, 2, 0 #)
-                                    | diff > 180 = (# 8, 8, 0 #)
-                                    | otherwise  = (# 6, 7, 3 #)
-                                !oR = UV.unsafeIndex sqrtLut (((cR * cR * w0 + p1R * p1R * w1 + p2R * p2R * w2) + 8) `shiftR` 4)
-                                !oG = UV.unsafeIndex sqrtLut (((cG * cG * w0 + p1G * p1G * w1 + p2G * p2G * w2) + 8) `shiftR` 4)
-                                !oB = UV.unsafeIndex sqrtLut (((cB * cB * w0 + p1B * p1B * w1 + p2B * p2B * w2) + 8) `shiftR` 4)
-                            in 0xFF000000 .|. (oR `shiftL` 16) .|. (oG `shiftL` 8) .|. oB
-                when (cur /= prev1 || prev1 /= prev2) $ do
-                    SMV.unsafeWrite prevFb2 idx prev1
-                    SMV.unsafeWrite prevFb idx cur
-                pokeElemOff (castPtr fbBytesPtr :: Ptr Word32) idx outPx
-                perceptualBlend (idx + 1)
-    perceptualBlend 0
+                if cur == prev1 && prev1 == prev2
+                    then do
+                        SMV.unsafeWrite outFb idx cur
+                        perceptualBlend (idx + 1) anyDiff
+                    else do
+                        let !cR  = fromIntegral ((cur   `shiftR` 16) .&. 0xFF) :: Int
+                            !cG  = fromIntegral ((cur   `shiftR` 8)  .&. 0xFF) :: Int
+                            !cB  = fromIntegral (cur   .&. 0xFF) :: Int
+                            !p1R = fromIntegral ((prev1 `shiftR` 16) .&. 0xFF) :: Int
+                            !p1G = fromIntegral ((prev1 `shiftR` 8)  .&. 0xFF) :: Int
+                            !p1B = fromIntegral (prev1 .&. 0xFF) :: Int
+                            !p2R = fromIntegral ((prev2 `shiftR` 16) .&. 0xFF) :: Int
+                            !p2G = fromIntegral ((prev2 `shiftR` 8)  .&. 0xFF) :: Int
+                            !p2B = fromIntegral (prev2 .&. 0xFF) :: Int
+                            !diff = abs (cR - p1R) + abs (cG - p1G) + abs (cB - p1B)
+                            !(# w0, w1, w2 #)
+                                | isPanning  = (# 14, 2, 0 #)
+                                | diff > 180 = (# 8, 8, 0 #)
+                                | otherwise  = (# 6, 7, 3 #)
+                            !oR = UV.unsafeIndex sqrtLut (((cR * cR * w0 + p1R * p1R * w1 + p2R * p2R * w2) + 8) `shiftR` 4)
+                            !oG = UV.unsafeIndex sqrtLut (((cG * cG * w0 + p1G * p1G * w1 + p2G * p2G * w2) + 8) `shiftR` 4)
+                            !oB = UV.unsafeIndex sqrtLut (((cB * cB * w0 + p1B * p1B * w1 + p2B * p2B * w2) + 8) `shiftR` 4)
+                            !outPx = 0xFF000000 .|. (oR `shiftL` 16) .|. (oG `shiftL` 8) .|. oB
+                        SMV.unsafeWrite prevFb2 idx prev1
+                        SMV.unsafeWrite prevFb idx cur
+                        SMV.unsafeWrite outFb idx outPx
+                        perceptualBlend (idx + 1) True
+    perceptualBlend 0 False
   where
     runLine :: Bool -> Int -> IO ()
     runLine isDraw totalCycles = go totalCycles 0

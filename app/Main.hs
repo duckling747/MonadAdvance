@@ -365,6 +365,7 @@ runEmulatorApp initialRomPath = do
                         drawText renderer 114 278 1 (SDL.V4 165 160 195 255) "          A/S=L/R   G=GRID   ESC=MENU"
                         drawText renderer 114 316 1 (SDL.V4 130 125 160 255) "TIP: DRAG AND DROP ANY .GBA FILE ONTO THIS WINDOW"
 
+            tBeforePresent <- RawTimer.getPerformanceCounter
             SDL.present renderer
 
             case (mSessNow, menuOpen) of
@@ -395,9 +396,11 @@ runEmulatorApp initialRomPath = do
             showPerf <- readIORef showPerfRef
             when (showPerf && frame `mod` 30 == 0) $ do
                 qDbg <- if audioDev > 0 then RawAudio.getQueuedAudioSize audioDev else pure 0
-                let !workMs = (fromIntegral (tAfterWork - t0) * 1000.0 :: Double) / fromIntegral perfFreq
+                rInfo <- SDL.getRendererInfo renderer
+                let !emuMs = (fromIntegral (tBeforePresent - t0) * 1000.0 :: Double) / fromIntegral perfFreq
+                    !gpuMs = (fromIntegral (tAfterWork - tBeforePresent) * 1000.0 :: Double) / fromIntegral perfFreq
                 SDL.windowTitle window SDL.$= T.pack
-                    ("MonadAdvance | WORK: " <> take 5 (show workMs) <> "ms | Q: " <> show qDbg <> " (G=Grid, P=Stats)")
+                    ("MonadAdvance [" <> T.unpack (SDL.rendererInfoName rInfo) <> "] EMU: " <> take 4 (show emuMs) <> "ms | GPU: " <> take 4 (show gpuMs) <> "ms | Q: " <> show qDbg)
 
             now <- RawTimer.getPerformanceCounter
             let !stepTicks = (perfFreq * 4389) `div` 262144

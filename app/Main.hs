@@ -205,8 +205,8 @@ runEmulatorApp initialRomPath = do
         Nothing -> pure ()
 
     fb         <- SMV.replicate (240 * 160) (0xFF000000 :: Word32)
-    prevFb     <- SMV.replicate (240 * 160) 0
-    prevFb2    <- SMV.replicate (240 * 160) 0
+    prevFb     <- SMV.replicate (240 * 160) (0xFF000000 :: Word32)
+    prevFb2    <- SMV.replicate (240 * 160) (0xFF000000 :: Word32)
     outFb      <- SMV.replicate (240 * 160) (0xFF000000 :: Word32)
     rbufs      <- newRenderBuffers
 

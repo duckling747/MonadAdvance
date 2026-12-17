@@ -255,6 +255,7 @@ checkCondition flags cond =
     v = testBit flags 28
 
 
+{-# INLINE finishStepCycles #-}
 finishStepCycles :: Bus -> IOVector Word32 -> Int -> Int -> Int -> IO Int
 finishStepCycles bus ps region fetchWait !baseCyc = do
     when (region >= 0x08 && region <= 0x0D) $ do
@@ -264,11 +265,12 @@ finishStepCycles bus ps region fetchWait !baseCyc = do
                 pfAfterFetch <- readScalarInt (busScalars bus) 18
                 sWaitVal     <- readScalarInt (busScalars bus) 19
                 let !internal = max 0 (baseCyc - 1)
-                    !gained   = internal `div` max 1 sWaitVal
+                    !gained   = internal `shiftR` countTrailingZeros (max 1 sWaitVal)
                 MV.unsafeWrite ps 1 (fromIntegral (min 8 (pfAfterFetch + gained)))
             else MV.unsafeWrite ps 1 0
     pure (baseCyc + fetchWait)
 
+{-# INLINE stepCPU #-}
 stepCPU :: CPU -> Bus -> IO ()
 stepCPU cpu bus = do
     isHalted <- readScalarInt (busScalars bus) 27

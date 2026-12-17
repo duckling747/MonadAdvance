@@ -277,9 +277,12 @@ finishStepCycles bus ps region fetchWait !baseCyc = do
     pure (baseCyc + fetchWait)
 
 runCycles :: CPU -> Bus -> Bool -> Int -> IO ()
-runCycles cpu bus !isDraw !totalCycles = go totalCycles 0
+runCycles cpu bus !isDraw !totalCycles = do
+    pc0    <- getReg cpu 15
+    flags0 <- MV.unsafeRead (cpsr cpu) 0
+    go totalCycles 0 pc0 flags0
   where
-    go !remaining !acc
+    go !remaining !acc !pc !flags
         | remaining <= 0 =
             when (acc > 0) $ do
                 _ <- stepTimers bus (fromIntegral acc)
@@ -294,8 +297,8 @@ runCycles cpu bus !isDraw !totalCycles = go totalCycles 0
                     if acc' >= 128
                         then do
                             _ <- stepTimers bus (fromIntegral acc')
-                            go (remaining - takeStall) 0
-                        else go (remaining - takeStall) acc'
+                            go (remaining - takeStall) 0 pc flags
+                        else go (remaining - takeStall) acc' pc flags
                 else do
                     isHalted <- readScalarInt (busScalars bus) 27
                     if isHalted /= 0
@@ -304,45 +307,61 @@ runCycles cpu bus !isDraw !totalCycles = go totalCycles 0
                             pure ()
                         else do
                             when isDraw $ writeScalarInt (busScalars bus) 13 (totalCycles - remaining)
-                            cycles <- stepCPU cpu bus
+                            cycles <- stepCPURegs cpu bus pc flags
                             if cycles <= 0
                                 then when (acc > 0) $ do
                                     _ <- stepTimers bus (fromIntegral acc)
                                     pure ()
                                 else do
+                                    pc'    <- getReg cpu 15
+                                    flags' <- MV.unsafeRead (cpsr cpu) 0
                                     let !used = max 1 cycles
                                         !acc' = acc + used
                                     if acc' >= 128
                                         then do
                                             _ <- stepTimers bus (fromIntegral acc')
-                                            go (remaining - used) 0
-                                        else go (remaining - used) acc'
+                                            go (remaining - used) 0 pc' flags'
+                                        else go (remaining - used) acc' pc' flags'
 
 {-# INLINE stepCPU #-}
 stepCPU :: CPU -> Bus -> IO Int
 stepCPU cpu bus = do
+    pc0    <- getReg cpu 15
+    flags0 <- MV.unsafeRead (cpsr cpu) 0
+    stepCPURegs cpu bus pc0 flags0
+
+{-# INLINE stepCPURegs #-}
+stepCPURegs :: CPU -> Bus -> Word32 -> Word32 -> IO Int
+stepCPURegs cpu bus !pcIn !flagsIn = do
     isHalted <- readScalarInt (busScalars bus) 27
     if isHalted /= 0
         then pure 1
         else do
             if16 <- rdByteArr16 (ioRegs bus) 0x202
-            when (if16 /= 0) $ do
-                flags0 <- MV.unsafeRead (cpsr cpu) 0
-                when (not (testBit flags0 7)) $ do
-                    imeB <- MV.unsafeRead (ioRegs bus) 0x208
-                    when (testBit imeB 0) $ do
-                        ie16 <- rdByteArr16 (ioRegs bus) 0x200
-                        let active16 = ie16 .&. if16
-                        when (active16 /= 0) $ do
-                            let activeL = fromIntegral active16
-                                activeH = fromIntegral (active16 `shiftR` 8)
-                            bL <- read8 bus 0x03007FF8
-                            bH <- read8 bus 0x03007FF9
-                            write8 bus 0x03007FF8 (bL .|. activeL)
-                            write8 bus 0x03007FF9 (bH .|. activeH)
-                            writeIORef (lastBiosWord bus) 0xE25EF004
-                            triggerIRQ cpu
-            pc <- getReg cpu 15
+            (!pc, !flags) <-
+                if if16 /= 0 && not (testBit flagsIn 7)
+                    then do
+                        imeB <- MV.unsafeRead (ioRegs bus) 0x208
+                        if testBit imeB 0
+                            then do
+                                ie16 <- rdByteArr16 (ioRegs bus) 0x200
+                                let active16 = ie16 .&. if16
+                                if active16 /= 0
+                                    then do
+                                        let activeL = fromIntegral active16
+                                            activeH = fromIntegral (active16 `shiftR` 8)
+                                        bL <- read8 bus 0x03007FF8
+                                        bH <- read8 bus 0x03007FF9
+                                        write8 bus 0x03007FF8 (bL .|. activeL)
+                                        write8 bus 0x03007FF9 (bH .|. activeH)
+                                        writeIORef (lastBiosWord bus) 0xE25EF004
+                                        triggerIRQ cpu
+                                        pcIrq <- getReg cpu 15
+                                        flIrq <- MV.unsafeRead (cpsr cpu) 0
+                                        pure (pcIrq, flIrq)
+                                    else pure (pcIn, flagsIn)
+                            else pure (pcIn, flagsIn)
+                    else pure (pcIn, flagsIn)
             let ScalarSlot pcSlot = slotCurPc
             if pc < 0x4000
                 then writeScalarW64 (busScalars bus) pcSlot (fromIntegral pc)
@@ -350,7 +369,6 @@ stepCPU cpu bus = do
                     lastPc <- readScalarW64 (busScalars bus) pcSlot
                     when (lastPc < 0x4000) $
                         writeScalarW64 (busScalars bus) pcSlot (fromIntegral pc)
-            flags <- MV.unsafeRead (cpsr cpu) 0
             let isThumb = testBit flags 5
                 stepBytes = if isThumb then 2 else 4 :: Word32
                 region = fromIntegral (pc `shiftR` 24) :: Int

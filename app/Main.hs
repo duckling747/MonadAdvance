@@ -5,6 +5,7 @@ module Main (main) where
 import Cartridge (Cartridge(..), SensorType(..), loadCartridge)
 import CPU.Core (CPU, newCPU, runCycles)
 import Control.Concurrent (forkOn, newEmptyMVar, newMVar, putMVar, takeMVar)
+import Data.Vector.Unboxed.Mutable qualified as UMV
 import Control.Exception (SomeException, catch)
 import Control.Monad (forever, when, void)
 import Data.Bits ((.&.), (.|.), clearBit, complement, setBit, shiftL, shiftR, testBit)
@@ -12,6 +13,7 @@ import Data.ByteString.Unsafe (unsafePackCStringLen, unsafeUseAsCString)
 import IconData (iconRgba64)
 import SDL.Internal.Types qualified as InternalTypes
 import SDL.Raw.Video qualified as RawVideo
+import Data.Int (Int32)
 import Data.IORef (IORef, newIORef, readIORef, writeIORef)
 import Data.Text qualified as T
 import Data.Vector.Storable.Mutable qualified as SMV
@@ -23,8 +25,8 @@ import Foreign.Marshal.Alloc (mallocBytes, free)
 import Foreign.Marshal.Utils (copyBytes, with)
 import Foreign.Ptr (Ptr, castPtr, nullFunPtr, nullPtr, plusPtr)
 import Foreign.Storable (pokeElemOff)
-import Memory.Bus (Bus(..), slotAudioBufLen, readSlotInt, writeSlotInt, loadSaveFile, newBus, raiseIrqFlag, writeSaveFile, writeScalarW64)
-import PPU.PPU (beginScanline, enterHBlank)
+import Memory.Bus (Bus(..), slotAudioBufLen, readSlotInt, writeSlotInt, readScalarInt, writeScalarInt, loadSaveFile, newBus, raiseIrqFlag, writeSaveFile, writeScalarW64)
+import PPU.PPU (beginScanline, enterHBlank, beginScanlineDeferred, enterHBlankDeferred, renderDeferredFrame)
 import PPU.Render (RenderBuffers, newRenderBuffers)
 import SDL qualified
 import SDL.Raw.Audio qualified as RawAudio
@@ -213,11 +215,27 @@ runEmulatorApp initialRomPath = do
     outFb      <- SMV.replicate (240 * 160) (0xFF000000 :: Word32)
     rbufs      <- newRenderBuffers
 
+    ppuStartVar    <- newEmptyMVar
+    ppuDoneVar     <- newMVar ()
+    ppuAffSnap     <- UMV.replicate (160 * 4) (0 :: Int32)
+    ppuMidDirty    <- newIORef False
+    ppuSyncCooldown <- newIORef (0 :: Int)
+    ppuSnapVram    <- UMV.replicate 0x18000 (0 :: Word8)
+    ppuSnapPal     <- UMV.replicate 0x400 (0 :: Word8)
+    ppuSnapOam     <- UMV.replicate 0x400 (0 :: Word8)
+    ppuSnapIo      <- UMV.replicate 0x400 (0 :: Word8)
+    ppuSnapScalars <- UMV.replicate 64 (0 :: Word64)
+
+    void $ forkOn 1 $ forever $ do
+        snapBus <- takeMVar ppuStartVar
+        renderDeferredFrame snapBus rbufs fb ppuAffSnap
+        putMVar ppuDoneVar ()
+
     blendStartVar <- newEmptyMVar
     blendDoneVar  <- newMVar (True, 0 :: Word64)
     prevDirtyRef  <- newIORef True
 
-    void $ forkOn 1 $ forever $ do
+    void $ forkOn 2 $ forever $ do
         () <- takeMVar blendStartVar
         tB0 <- RawTimer.getPerformanceCounter
         let countChanged !i !acc
@@ -331,9 +349,8 @@ runEmulatorApp initialRomPath = do
             case mSessNow of
                 Just EmuSession{..} -> do
                     when (not menuOpen) $ do
-                        tCpuPpu <- stepEmulatorFrame sessCpu sessBus sessSavPath rbufs fb showGridRef events
+                        () <- takeMVar ppuDoneVar
                         (dirtyFrame, tBlend) <- takeMVar blendDoneVar
-                        writeIORef subTimesRef (tCpuPpu, tBlend)
                         forceUp <- readIORef forceUploadRef
                         when (dirtyFrame || forceUp) $ do
                             writeIORef forceUploadRef False
@@ -358,6 +375,41 @@ runEmulatorApp initialRomPath = do
                             SMV.unsafeWith blendInFb $ \dstFb ->
                                 copyBytes dstFb srcFb (240 * 160 * 4)
                         putMVar blendStartVar ()
+
+                        d0 <- MV.unsafeRead (ioRegs sessBus) 0xBB
+                        d1 <- MV.unsafeRead (ioRegs sessBus) 0xC7
+                        d2 <- MV.unsafeRead (ioRegs sessBus) 0xD3
+                        d3 <- MV.unsafeRead (ioRegs sessBus) 0xDF
+                        let hasHBlankDma = any (\c -> testBit c 7 && ((c `shiftR` 4) .&. 3) == 2) [d0, d1, d2, d3]
+                        wasDirty <- readIORef ppuMidDirty
+                        cool <- readIORef ppuSyncCooldown
+                        let !cool' = if hasHBlankDma || wasDirty then 10 else max 0 (cool - 1)
+                        writeIORef ppuSyncCooldown cool'
+                        if cool' > 0
+                            then do
+                                writeIORef ppuMidDirty False
+                                tCpuPpu <- stepEmulatorFrameSync sessCpu sessBus sessSavPath rbufs fb ppuMidDirty showGridRef events
+                                writeIORef subTimesRef (tCpuPpu, tBlend)
+                                putMVar ppuDoneVar ()
+                            else do
+                                let snapBus = sessBus
+                                        { vram = ppuSnapVram
+                                        , palette = ppuSnapPal
+                                        , oam = ppuSnapOam
+                                        , ioRegs = ppuSnapIo
+                                        , busScalars = ppuSnapScalars
+                                        }
+                                tCpuPpu <- stepEmulatorFrame sessCpu sessBus snapBus sessSavPath rbufs fb ppuAffSnap ppuMidDirty showGridRef events
+                                writeIORef subTimesRef (tCpuPpu, tBlend)
+                                wasMidDirty <- readIORef ppuMidDirty
+                                if wasMidDirty
+                                    then putMVar ppuDoneVar ()
+                                    else do
+                                        UMV.unsafeCopy ppuSnapVram (vram sessBus)
+                                        UMV.unsafeCopy ppuSnapPal (palette sessBus)
+                                        UMV.unsafeCopy ppuSnapOam (oam sessBus)
+                                        UMV.unsafeCopy ppuSnapIo (ioRegs sessBus)
+                                        putMVar ppuStartVar snapBus
                     SDL.copy renderer texture Nothing Nothing
                     showGrid <- readIORef showGridRef
                     when showGrid $
@@ -506,16 +558,18 @@ maybeToList (Just x) = [x]
 maybeToList Nothing  = []
 
 stepEmulatorFrame
-    :: CPU -> Bus -> FilePath -> RenderBuffers
-    -> SMV.IOVector Word32 -> IORef Bool -> [SDL.Event] -> IO Word64
-stepEmulatorFrame cpu bus savPath rbufs fb showGridRef events = do
+    :: CPU -> Bus -> Bus -> FilePath -> RenderBuffers
+    -> SMV.IOVector Word32 -> UMV.IOVector Int32 -> IORef Bool
+    -> IORef Bool -> [SDL.Event] -> IO Word64
+stepEmulatorFrame cpu bus snapBus savPath rbufs fb affSnap midDirtyRef showGridRef events = do
     tStep0 <- RawTimer.getPerformanceCounter
+    writeIORef midDirtyRef False
     let activeLoop !ln
             | ln >= 160 = pure ()
             | otherwise = do
-                beginScanline cpu bus rbufs fb (fromIntegral ln)
+                beginScanlineDeferred cpu bus snapBus rbufs fb affSnap midDirtyRef (fromIntegral ln)
                 runCycles cpu bus True 1006
-                enterHBlank cpu bus rbufs fb (fromIntegral ln)
+                enterHBlankDeferred cpu bus snapBus rbufs fb affSnap midDirtyRef (fromIntegral ln)
                 runCycles cpu bus False 226
                 activeLoop (ln + 1)
     activeLoop (0 :: Int)
@@ -537,6 +591,49 @@ stepEmulatorFrame cpu bus savPath rbufs fb showGridRef events = do
         if dirty == 1
             then writeIORef (saveDirty bus) 0 >> writeSaveFile bus savPath
             else writeIORef (saveDirty bus) (dirty - 1)
+
+    tEndStep <- RawTimer.getPerformanceCounter
+    pure (tEndStep - tStep0)
+
+stepEmulatorFrameSync
+    :: CPU -> Bus -> FilePath -> RenderBuffers
+    -> SMV.IOVector Word32 -> IORef Bool -> IORef Bool -> [SDL.Event] -> IO Word64
+stepEmulatorFrameSync cpu bus savPath rbufs fb midDirtyRef showGridRef events = do
+    tStep0 <- RawTimer.getPerformanceCounter
+    let activeLoop !ln
+            | ln >= 160 = pure ()
+            | otherwise = do
+                beginScanline cpu bus rbufs fb (fromIntegral ln)
+                origHook <- readIORef (ppuFlushHook bus)
+                writeIORef (ppuFlushHook bus) $ \dot -> do
+                    writeIORef midDirtyRef True
+                    origHook dot
+                runCycles cpu bus True 1006
+                writeIORef (ppuFlushHook bus) $ \_ -> writeIORef midDirtyRef True
+                enterHBlank cpu bus rbufs fb (fromIntegral ln)
+                writeIORef (ppuFlushHook bus) (\_ -> pure ())
+                runCycles cpu bus False 226
+                activeLoop (ln + 1)
+    activeLoop (0 :: Int)
+
+    updateJoypad bus showGridRef events
+
+    let vblankLoop !ln
+            | ln >= 228 = pure ()
+            | otherwise = do
+                beginScanline cpu bus rbufs fb (fromIntegral ln)
+                runCycles cpu bus False 960
+                enterHBlank cpu bus rbufs fb (fromIntegral ln)
+                runCycles cpu bus False 272
+                vblankLoop (ln + 1)
+    vblankLoop (160 :: Int)
+
+    flushInterval <- readScalarInt (busScalars bus) 12
+    when (flushInterval > 0) $ do
+        let nextFlush = flushInterval - 1
+        writeScalarInt (busScalars bus) 12 nextFlush
+        when (nextFlush == 0) $
+            writeSaveFile bus savPath
 
     tEndStep <- RawTimer.getPerformanceCounter
     pure (tEndStep - tStep0)

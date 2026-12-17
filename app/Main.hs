@@ -33,16 +33,16 @@ import Foreign.C.String (withCString)
 import System.Environment (getArgs)
 import UI (Rect(..), UiInput(..), drawButton, drawFileDialog, drawPanel, drawText, initFileDialog)
 
-foreign import ccall unsafe "SDL_SetHint"
-    c_sdlSetHint :: Ptr a -> Ptr a -> IO Int
-
 #if defined(mingw32_HOST_OS)
 import Foreign.C.Types (CUInt(..))
-foreign import stdcall unsafe "timeBeginPeriod"
+foreign import ccall unsafe "timeBeginPeriod"
     c_timeBeginPeriod :: CUInt -> IO CUInt
-foreign import stdcall unsafe "timeEndPeriod"
+foreign import ccall unsafe "timeEndPeriod"
     c_timeEndPeriod :: CUInt -> IO CUInt
 #endif
+
+foreign import ccall unsafe "SDL_SetHint"
+    c_sdlSetHint :: Ptr a -> Ptr a -> IO Int
 
 enableHighResTimer :: IO ()
 enableHighResTimer = do

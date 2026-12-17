@@ -745,6 +745,7 @@ executeAlu cpu bus pc thumb op rd lhs rhs setFlags = do
 
     pure True
 
+{-# NOINLINE executeLoadStore #-}
 executeLoadStore
     :: CPU -> Bus -> Word32 -> Bool
     -> Bool -> Width -> Int -> Int -> Operand -> Bool -> Bool -> Bool
@@ -826,6 +827,7 @@ executeLoadStore cpu bus pc thumb load transferWidth baseReg dest
             then pure ()
             else setReg cpu 15 (pc + if thumb then 2 else 4)
 
+{-# NOINLINE executeBlockTransfer #-}
 executeBlockTransfer
     :: CPU -> Bus -> Word32 -> Bool
     -> Bool -> Int -> Word16 -> AddressMode -> Bool -> Bool
@@ -932,6 +934,7 @@ showHexWord value = reverse (go value)
                     else toEnum (fromEnum 'a' + digit - 10)
         in char : go (n `shiftR` 4)
 
+{-# NOINLINE executeSwi #-}
 executeSwi :: CPU -> Bus -> Word32 -> Word32 -> Word8 -> IO ()
 executeSwi cpu bus pc instrLen num = do
     let nextPc = pc + instrLen

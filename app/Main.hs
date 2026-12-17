@@ -532,7 +532,7 @@ stepEmulatorFrame cpu bus savPath rbufs fb prevFb prevFb2 outFb showGridRef even
                         let takeStall = min remaining stalls
                             acc'      = acc + takeStall
                         writeScalarInt (busScalars bus) 11 (stalls - takeStall)
-                        if acc' >= 16
+                        if acc' >= 64
                             then do
                                 _ <- stepTimers bus (fromIntegral acc')
                                 go (remaining - takeStall) 0
@@ -551,7 +551,7 @@ stepEmulatorFrame cpu bus savPath rbufs fb prevFb prevFb2 outFb showGridRef even
                                     else do
                                         let used = max 1 cycles
                                             acc' = acc + used
-                                        if acc' >= 16
+                                        if acc' >= 64
                                             then do
                                                 _ <- stepTimers bus (fromIntegral acc')
                                                 go (remaining - used) 0

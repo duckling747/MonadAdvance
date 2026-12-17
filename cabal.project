@@ -65,9 +65,14 @@ if os(osx)
       -O2
 
 if os(windows)
+  package *
+    ghc-options:
+      -fregs-graph
+
   program-options
     ghc-options:
       -fasm
+      -fregs-graph
       -optc-O2
       -mavx2
       -mbmi2

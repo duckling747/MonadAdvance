@@ -55,7 +55,7 @@ import Memory.Bus
     , slotPrefetchAfterFetch, slotSeqWait, slotCurPc, slotPrefetchEn
     , stepTimers
     , readScalarInt, writeScalarInt, readScalarW64, writeScalarW64
-    , rdRom16, rdRom32, rdByteArr16, wrByteArr32
+    , rdRom16, rdRom32, rdByteArr16
     , memoryAccessCycles
     )
 
@@ -419,93 +419,10 @@ stepCPURegs cpu bus !_isDraw !pcIn !flagsIn = do
                         blk cpu bus flags
                 else stepSingleInstr cpu bus pc flags isThumb stepBytes region
 
-readsFlags :: Instruction -> Bool
-readsFlags inst = case inst of
-    Alu OpADC _ _ _ _ -> True
-    Alu OpSBC _ _ _ _ -> True
-    Alu OpRSC _ _ _ _ -> True
-    Alu _ _ _ (ShiftedRegister _ ShiftROR 0) _ -> True
-    Branch cond _ _ -> cond /= CondAL
-    MRS _ _ -> True
-    MSR _ _ _ -> True
-    _ -> False
-
-writesAllFlags :: Instruction -> Bool
-writesAllFlags inst = case inst of
-    Alu OpMUL _ _ _ _ -> False
-    Alu _ _ _ _ True  -> True
-    _                 -> False
-
-flagsDeadAhead :: Bus -> Int -> Int -> Bool
-flagsDeadAhead bus !off !remLeft
-    | remLeft <= 0 = False
-    | otherwise =
-        let !inst = decodeThumb (rdRom16 (rom bus) off)
-        in if readsFlags inst
-            then False
-            else if writesAllFlags inst
-                then True
-                else case inst of
-                    LoadStore _ _ _ rd _ _ _ _ | rd /= 15 -> flagsDeadAhead bus (off + 2) (remLeft - 1)
-                    AddSP _ _ -> flagsDeadAhead bus (off + 2) (remLeft - 1)
-                    AddPCSP _ _ _ -> flagsDeadAhead bus (off + 2) (remLeft - 1)
-                    _ -> False
-
-type TBlockFn = CPU -> Bus -> Word32 -> Word32 -> Word32 -> Word32 -> Word32 -> Word32 -> Word32 -> Word32 -> Word32 -> IO Int
-
-{-# INLINE getLowReg #-}
-getLowReg :: Int -> Word32 -> Word32 -> Word32 -> Word32 -> Word32 -> Word32 -> Word32 -> Word32 -> Word32
-getLowReg r r0 r1 r2 r3 r4 r5 r6 r7 = case r of
-    0 -> r0; 1 -> r1; 2 -> r2; 3 -> r3
-    4 -> r4; 5 -> r5; 6 -> r6; _ -> r7
-
-{-# INLINE setLowReg #-}
-setLowReg :: Int -> Word32 -> Word32 -> Word32 -> Word32 -> Word32 -> Word32 -> Word32 -> Word32 -> Word32
-          -> (Word32 -> Word32 -> Word32 -> Word32 -> Word32 -> Word32 -> Word32 -> Word32 -> a) -> a
-setLowReg r v r0 r1 r2 r3 r4 r5 r6 r7 k = case r of
-    0 -> k v  r1 r2 r3 r4 r5 r6 r7
-    1 -> k r0 v  r2 r3 r4 r5 r6 r7
-    2 -> k r0 r1 v  r3 r4 r5 r6 r7
-    3 -> k r0 r1 r2 v  r4 r5 r6 r7
-    4 -> k r0 r1 r2 r3 v  r5 r6 r7
-    5 -> k r0 r1 r2 r3 r4 v  r6 r7
-    6 -> k r0 r1 r2 r3 r4 r5 v  r7
-    _ -> k r0 r1 r2 r3 r4 r5 r6 v
-
-{-# INLINE flushLowRegs #-}
-flushLowRegs :: CPU -> Word32 -> Word32 -> Word32 -> Word32 -> Word32 -> Word32 -> Word32 -> Word32 -> IO ()
-flushLowRegs cpu !r0 !r1 !r2 !r3 !r4 !r5 !r6 !r7 = do
-    let !rv = regs cpu
-    MV.unsafeWrite rv 0 r0; MV.unsafeWrite rv 1 r1; MV.unsafeWrite rv 2 r2; MV.unsafeWrite rv 3 r3
-    MV.unsafeWrite rv 4 r4; MV.unsafeWrite rv 5 r5; MV.unsafeWrite rv 6 r6; MV.unsafeWrite rv 7 r7
-
-{-# INLINE evalThumbOpReg #-}
-evalThumbOpReg :: Word32 -> Word32 -> Operand -> Word32 -> Word32 -> Word32 -> Word32 -> Word32 -> Word32 -> Word32 -> Word32 -> (# Word32, Bool #)
-evalThumbOpReg pc flags op r0 r1 r2 r3 r4 r5 r6 r7 = case op of
-    Immediate val carry ->
-        (# val, maybe (testBit flags 29) id carry #)
-    Register idx ->
-        let !v = if idx == 15 then pc + 4 else getLowReg idx r0 r1 r2 r3 r4 r5 r6 r7
-        in (# v, testBit flags 29 #)
-    ShiftedRegister rm stype amt ->
-        let !v = if rm == 15 then pc + 4 else getLowReg rm r0 r1 r2 r3 r4 r5 r6 r7
-        in barrelShiftImm stype v amt (testBit flags 29)
-    RegisterShiftedRegister rm stype rs ->
-        let !v = if rm == 15 then pc + 4 else getLowReg rm r0 r1 r2 r3 r4 r5 r6 r7
-            !s = getLowReg rs r0 r1 r2 r3 r4 r5 r6 r7
-        in shiftRegister v stype (fromIntegral (s .&. 0xFF)) (testBit flags 29)
-
-isLowOp :: Operand -> Bool
-isLowOp (Immediate _ _) = True
-isLowOp (Register r) = r < 8 || r == 15
-isLowOp (ShiftedRegister r _ _) = r < 8 || r == 15
-isLowOp (RegisterShiftedRegister rm _ rs) = rm < 8 && rs < 8
-
 compileThumbBlock :: Bus -> Word32 -> BlockFn
 compileThumbBlock bus !startPc =
     let !baseOff = fromIntegral (startPc .&. 0x01FFFFFE) :: Int
-        !maxInstrs = min 24 ((0x100 - fromIntegral (startPc .&. 0xFF)) `shiftR` 1)
-        build :: Int -> Word32 -> Int -> Int -> TBlockFn
+        !maxInstrs = min 16 ((0x100 - fromIntegral (startPc .&. 0xFF)) `shiftR` 1)
         build !k !curPc !off !accBaseCyc
             | k >= maxInstrs = finalize curPc accBaseCyc k
             | otherwise =
@@ -515,67 +432,46 @@ compileThumbBlock bus !startPc =
                     !nextOff = off + 2
                     !c = estimateInstructionCycles inst
                 in case inst of
-                    Alu op rd lhs rhs setFlags | rd < 8 && isLowOp lhs && isLowOp rhs ->
+                    Alu op rd lhs rhs setFlags | rd /= 15 && not setFlags ->
                         let !rest = build (k + 1) nextPc nextOff (accBaseCyc + c)
-                        in if not setFlags || flagsDeadAhead bus nextOff (maxInstrs - k - 1)
-                            then \cpu b !fl !r0 !r1 !r2 !r3 !r4 !r5 !r6 !r7 ->
-                                let !(# a, _ #) = evalThumbOpReg curPc fl lhs r0 r1 r2 r3 r4 r5 r6 r7
-                                    !(# rhsV, sc #) = evalThumbOpReg curPc fl rhs r0 r1 r2 r3 r4 r5 r6 r7
-                                    !(# _, val, _ #) = evalAlu op a rhsV sc fl
-                                in setLowReg rd val r0 r1 r2 r3 r4 r5 r6 r7 (rest cpu b fl)
-                            else \cpu b !fl !r0 !r1 !r2 !r3 !r4 !r5 !r6 !r7 -> do
-                                let !(# a, _ #) = evalThumbOpReg curPc fl lhs r0 r1 r2 r3 r4 r5 r6 r7
-                                    !(# rhsV, sc #) = evalThumbOpReg curPc fl rhs r0 r1 r2 r3 r4 r5 r6 r7
-                                    !(# hasRes, val, fl' #) = evalAlu op a rhsV sc fl
-                                writeCPSR cpu fl'
-                                if hasRes
-                                    then setLowReg rd val r0 r1 r2 r3 r4 r5 r6 r7 (rest cpu b fl')
-                                    else rest cpu b fl' r0 r1 r2 r3 r4 r5 r6 r7
-                    AddPCSP useSp rd amt | rd < 8 ->
-                        let !basePc = (curPc + 4) .&. complement 3
-                            !rest = build (k + 1) nextPc nextOff (accBaseCyc + c)
-                        in \cpu b !fl !r0 !r1 !r2 !r3 !r4 !r5 !r6 !r7 -> do
-                            base <- if useSp then getReg cpu 13 else pure basePc
-                            setLowReg rd (base + amt) r0 r1 r2 r3 r4 r5 r6 r7 (rest cpu b fl)
-                    AddSP isSub amt ->
-                        let !rest = build (k + 1) nextPc nextOff (accBaseCyc + c)
-                        in \cpu b !fl !r0 !r1 !r2 !r3 !r4 !r5 !r6 !r7 -> do
-                            sp <- getReg cpu 13
-                            setReg cpu 13 (if isSub then sp - amt else sp + amt)
-                            rest cpu b fl r0 r1 r2 r3 r4 r5 r6 r7
+                        in \cpu b fl -> do
+                            executeAluFast cpu curPc fl True op rd lhs rhs
+                            rest cpu b fl
                     LoadStore load w rn rd offOp pre add wb | rd /= 15 ->
                         let !rest = build (k + 1) nextPc nextOff (accBaseCyc + c)
-                        in \cpu b !fl !r0 !r1 !r2 !r3 !r4 !r5 !r6 !r7 -> do
-                            flushLowRegs cpu r0 r1 r2 r3 r4 r5 r6 r7
+                        in \cpu b fl -> do
                             _ <- executeLoadStore cpu b curPc fl True load w rn rd offOp pre add wb
-                            let !rv = regs cpu
-                            r0' <- MV.unsafeRead rv 0; r1' <- MV.unsafeRead rv 1; r2' <- MV.unsafeRead rv 2; r3' <- MV.unsafeRead rv 3
-                            r4' <- MV.unsafeRead rv 4; r5' <- MV.unsafeRead rv 5; r6' <- MV.unsafeRead rv 6; r7' <- MV.unsafeRead rv 7
-                            rest cpu b fl r0' r1' r2' r3' r4' r5' r6' r7'
-                    Branch CondAL offset False ->
-                        let !targetPc = fromIntegral ((fromIntegral (curPc + 4) :: Int32) + offset) :: Word32
-                            !targetOff = fromIntegral (targetPc .&. 0x01FFFFFE) :: Int
-                        in if (targetPc `shiftR` 8) == (startPc `shiftR` 8) && k + 2 < maxInstrs
-                            then build (k + 1) targetPc targetOff (accBaseCyc + c)
-                            else exitInstr k curPc nextPc (accBaseCyc + c) inst
-                    _ -> exitInstr k curPc nextPc (accBaseCyc + c) inst
-        exitInstr !k !curPc !nextPc !totBase !inst =
-            \cpu b !fl !r0 !r1 !r2 !r3 !r4 !r5 !r6 !r7 -> do
-                flushLowRegs cpu r0 r1 r2 r3 r4 r5 r6 r7
-                let !ps = pipeState cpu
-                MV.unsafeWrite ps 0 curPc
-                MV.unsafeWrite ps 2 1
-                MV.unsafeWrite ps 3 1
-                MV.unsafeWrite ps 4 nextPc
-                ok <- executeInstruction cpu b curPc fl True inst
-                if ok
-                    then do
-                        sW <- MV.unsafeRead (waitStates b) 8
-                        pure (max 1 (totBase + sW * (k + 1) + 2))
-                    else pure 0
+                            rest cpu b fl
+                    AddSP isSub amt ->
+                        let !rest = build (k + 1) nextPc nextOff (accBaseCyc + c)
+                        in \cpu b fl -> do
+                            sp <- getReg cpu 13
+                            setReg cpu 13 (if isSub then sp - amt else sp + amt)
+                            rest cpu b fl
+                    AddPCSP useSp rd amt ->
+                        let !basePc = (curPc + 4) .&. complement 3
+                            !rest = build (k + 1) nextPc nextOff (accBaseCyc + c)
+                        in \cpu b fl -> do
+                            base <- if useSp then getReg cpu 13 else pure basePc
+                            setReg cpu rd (base + amt)
+                            rest cpu b fl
+                    _ ->
+                        let !totBase = accBaseCyc + c
+                        in \cpu b fl -> do
+                            let !ps = pipeState cpu
+                            MV.unsafeWrite ps 0 curPc
+                            MV.unsafeWrite ps 2 1
+                            MV.unsafeWrite ps 3 1
+                            MV.unsafeWrite ps 4 nextPc
+                            ok <- executeInstruction cpu b curPc fl True inst
+                            if ok
+                                then do
+                                    sW <- MV.unsafeRead (waitStates b) 8
+                                    let !fw = sW * (k + 1) + 2
+                                    pure (max 1 (totBase + fw))
+                                else pure 0
         finalize !endPc !totBase !k =
-            \cpu b _fl !r0 !r1 !r2 !r3 !r4 !r5 !r6 !r7 -> do
-                flushLowRegs cpu r0 r1 r2 r3 r4 r5 r6 r7
+            \cpu b _fl -> do
                 let !ps = pipeState cpu
                 MV.unsafeWrite ps 0 (endPc - 2)
                 MV.unsafeWrite ps 2 1
@@ -586,12 +482,8 @@ compileThumbBlock bus !startPc =
                 pure (max 1 (totBase + sW * k + 2))
     in if maxInstrs <= 0
         then \cpu b fl -> stepSingleInstr cpu b startPc fl True 2 (fromIntegral (startPc `shiftR` 24))
-        else let !entry = build 0 startPc baseOff 0
-             in \cpu b fl -> do
-                 let !rv = regs cpu
-                 r0 <- MV.unsafeRead rv 0; r1 <- MV.unsafeRead rv 1; r2 <- MV.unsafeRead rv 2; r3 <- MV.unsafeRead rv 3
-                 r4 <- MV.unsafeRead rv 4; r5 <- MV.unsafeRead rv 5; r6 <- MV.unsafeRead rv 6; r7 <- MV.unsafeRead rv 7
-                 entry cpu b fl r0 r1 r2 r3 r4 r5 r6 r7
+        else build 0 startPc baseOff 0
+
 compileArmBlock :: Bus -> Word32 -> BlockFn
 compileArmBlock bus !startPc =
     let !baseOff = fromIntegral (startPc .&. 0x01FFFFFC) :: Int
@@ -1419,35 +1311,11 @@ executeSwi cpu bus pc instrLen num = do
             ctrl <- getReg cpu 2
             let count = (ctrl .&. 0x1FFFFF) .&. complement 7
                 fixedSrc = testBit ctrl 24
-                sReg = src `shiftR` 24
-                dReg = dst `shiftR` 24
-                sAligned = (src .&. 3) == 0
-                dAligned = (dst .&. 3) == 0
             when (count > 0) $
-                if not fixedSrc && sAligned && dAligned && sReg >= 0x08 && sReg <= 0x0C && (dReg == 0x02 || dReg == 0x03 || dReg == 0x06)
-                    then do
-                        let !sOff0 = fromIntegral (src .&. 0x01FFFFFF) :: Int
-                            !dOff0 = fromIntegral (if dReg == 0x06 then (let o = dst .&. 0x1FFFF in if o >= 0x18000 then o - 0x8000 else o) else dst .&. (if dReg == 0x02 then 0x3FFFF else 0x7FFF)) :: Int
-                            !dstVec = if dReg == 0x02 then ewram bus else if dReg == 0x03 then iwram bus else vram bus
-                            !dstMask = if dReg == 0x02 then 0x3FFFC else if dReg == 0x03 then 0x7FFC else 0x17FFC
-                            fastRomLoop !i
-                                | i >= fromIntegral count = pure ()
-                                | otherwise = do
-                                    let !v = rdRom32 (rom bus) (sOff0 + i * 4)
-                                    wrByteArr32 dstVec ((dOff0 + i * 4) .&. dstMask) v
-                                    fastRomLoop (i + 1)
-                        fastRomLoop 0
-                        when (dReg == 0x03) $ do
-                            g <- readScalarW64 (busScalars bus) 47
-                            writeScalarW64 (busScalars bus) 47 (g + 1)
-                        when (dReg == 0x06) $ do
-                            g <- readScalarW64 (busScalars bus) 15
-                            writeScalarW64 (busScalars bus) 15 (g + 1)
-                    else
-                        forM_ [0 .. count - 1] $ \i -> do
-                            let srcAddress = if fixedSrc then src else src + i * 4
-                                dstAddress = dst + i * 4
-                            read32 bus srcAddress >>= write32 bus dstAddress
+                forM_ [0 .. count - 1] $ \i -> do
+                    let srcAddress = if fixedSrc then src else src + i * 4
+                        dstAddress = dst + i * 4
+                    read32 bus srcAddress >>= write32 bus dstAddress
             setReg cpu 15 nextPc
 
         -- BgAffineSet

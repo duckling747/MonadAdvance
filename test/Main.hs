@@ -281,6 +281,10 @@ main = do
     testAudioWaveVolumeShifts
     testAudioFifoOverflowAndHold
     testAudioM4aDriverMode
+    testAudioPsgMidNoteUpdates
+    testAudioNoiseClockDivisors
+    testAudioM4aVSyncToggle
+    testAudioM4aMultiChannelClip
 
     hasRomsDir <- doesDirectoryExist "test/roms"
     when hasRomsDir $ do
@@ -2538,3 +2542,103 @@ testAudioM4aDriverMode = do
             putStrLn "FAIL [M4A Reverb Mode]: zero samples generated"
             exitFailure
     putStrLn "PASS: Audio M4A SoundDriverMode reverb/polyphony/master-volume configuration"
+
+testAudioPsgMidNoteUpdates :: IO ()
+testAudioPsgMidNoteUpdates = do
+    bus <- newBus dummyCart
+    write16 bus 0x04000084 0x0080
+    write16 bus 0x04000080 0x7777
+    write16 bus 0x04000082 0x0002
+
+    -- Trigger Ch2 at envelope 12, decay step 2, freq 0x400
+    write16 bus 0x04000068 0xC280
+    write16 bus 0x0400006C 0x8400
+    void $ stepTimers bus 524288 -- 2 * 64Hz ticks (step=2) -> env = 11
+    envMid <- readIORef (psgEnv2 bus)
+    assertEq "PSG Ch2 decayed to env 11" 11 envMid
+
+    -- Write new frequency 0x600 WITHOUT bit 15 (Trigger = 0): must NOT reset env back to 12!
+    write16 bus 0x0400006C 0x0600
+    envNoRetrig <- readIORef (psgEnv2 bus)
+    assertEq "PSG Ch2 frequency update without trigger preserves active envelope (11)" 11 envNoRetrig
+    putStrLn "PASS: Audio PSG mid-note frequency update without envelope retrigger"
+
+testAudioNoiseClockDivisors :: IO ()
+testAudioNoiseClockDivisors = do
+    bus <- newBus dummyCart
+    write16 bus 0x04000084 0x0080
+    write16 bus 0x04000080 0x7777
+    write16 bus 0x04000082 0x0002
+
+    -- Fast noise: divisor code r=0, shift s=0, 15-bit LFSR (0x8000)
+    write16 bus 0x04000078 0xF000
+    write16 bus 0x0400007C 0x8000
+    writeSlotInt bus slotAudioBufLen 0
+    void $ stepTimers bus 4096
+    nFast <- readSlotInt bus slotAudioBufLen
+    when (nFast == 0) $ do
+        putStrLn "FAIL [PSG Ch4 Noise]: zero samples generated for divisor r=0"
+        exitFailure
+    putStrLn "PASS: Audio Channel 4 noise divisor r=0 high-rate LFSR generation"
+
+testAudioM4aVSyncToggle :: IO ()
+testAudioM4aVSyncToggle = do
+    bus <- newBus dummyCart
+    cpu <- newCPU dummyCart
+
+    setReg cpu 0 0x03005000
+    runSingleArm cpu bus 0x02000000 0xEF1A0000 -- SoundDriverInit
+    write16 bus 0x040000C6 0xB600
+    write16 bus 0x040000D2 0xB600
+
+    runSingleArm cpu bus 0x02000004 0xEF280000 -- SWI 0x28 SoundDriverVSyncOff
+    d1Off <- read16 bus 0x040000C6
+    assertEq "SoundDriverVSyncOff disabled DMA1" 0 (d1Off .&. 0x8000)
+
+    runSingleArm cpu bus 0x02000008 0xEF290000 -- SWI 0x29 SoundDriverVSyncOn
+    d1On <- read16 bus 0x040000C6
+    d2On <- read16 bus 0x040000D2
+    assertEq "SoundDriverVSyncOn re-enabled DMA1" 0x8000 (d1On .&. 0x8000)
+    assertEq "SoundDriverVSyncOn re-enabled DMA2" 0x8000 (d2On .&. 0x8000)
+    putStrLn "PASS: Audio M4A SoundDriverVSyncOff / SoundDriverVSyncOn DMA toggle"
+
+testAudioM4aMultiChannelClip :: IO ()
+testAudioM4aMultiChannelClip = do
+    bus <- newBus dummyCart
+    cpu <- newCPU dummyCart
+
+    setReg cpu 0 0x03005000
+    runSingleArm cpu bus 0x02000000 0xEF1A0000 -- SoundDriverInit
+
+    -- Create a max-amplitude +127 PCM sample loop in EWRAM (0x02004000)
+    write16 bus 0x02004000 0x4000 -- loop flag
+    write32 bus 0x02004004 (16 `shiftL` 10)
+    write32 bus 0x02004008 0 -- loopStart = 0
+    write32 bus 0x0200400C 16 -- len = 16
+    forM_ [0 .. 15 :: Word32] $ \i -> write8 bus (0x02004010 + i) 0x7F
+
+    -- Activate all 8 M4A channels simultaneously at max volume (127)
+    forM_ [0 .. 7 :: Word32] $ \ch -> do
+        let chBase = 0x03005050 + ch * 0x40
+        write8  bus chBase 0x80
+        write8  bus (chBase + 2) 127 -- leftVol
+        write8  bus (chBase + 3) 127 -- rightVol
+        write32 bus (chBase + 0x18) (16 `shiftL` 10)
+        write32 bus (chBase + 0x1C) 0x02004000
+        write32 bus (chBase + 0x20) 0x02004010
+
+    writeSlotInt bus slotAudioBufLen 0
+    runSingleArm cpu bus 0x02000004 0xEF1D0000
+    runSingleArm cpu bus 0x02000008 0xEF1C0000
+    void $ stepTimers bus 280896
+    n <- readSlotInt bus slotAudioBufLen
+    let checkBounds !i
+            | i >= n = pure ()
+            | otherwise = do
+                s <- SMV.unsafeRead (audioBuf bus) i
+                when (s < (-1.0) || s > 1.0 || isNaN s) $ do
+                    putStrLn ("FAIL [M4A 8-Ch Clip]: sample out of [-1.0, 1.0]: " <> show s)
+                    exitFailure
+                checkBounds (i + 1)
+    checkBounds 0
+    putStrLn "PASS: Audio M4A 8-channel simultaneous max-volume saturation clamping"

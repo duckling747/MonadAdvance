@@ -50,6 +50,7 @@ import Memory.Bus
     , write16
     , write32
     , readScalarInt, writeScalarInt, readScalarW64, writeScalarW64
+    , rdRom16, rdRom32
     , memoryAccessCycles
     )
 
@@ -344,25 +345,36 @@ stepCPU cpu bus = do
                 !isPipeHit = pValW == 1 && pThmW == thumbW && pAddr == pc
                 !refillExtra = if isPipeHit then 0 else 2
             (opcode, pipeOp2) <-
-                if isPipeHit
+                if region >= 0x08 && region <= 0x0C && (pc .&. 0x01FFFF00) /= 0
                     then do
-                        op0 <- MV.unsafeRead ps 5
-                        op1 <- MV.unsafeRead ps 6
-                        op2 <- if isThumb then fromIntegral <$> read16 bus (pc + 4) else read32 bus (pc + 8)
+                        let !off0 = fromIntegral (pc .&. 0x01FFFFFF)
+                            !off2 = fromIntegral ((pc + stepBytes * 2) .&. 0x01FFFFFF)
+                            !op0  = if isThumb then fromIntegral (rdRom16 (rom bus) (off0 .&. complement 1)) else rdRom32 (rom bus) (off0 .&. complement 3)
+                            !op2  = if isThumb then fromIntegral (rdRom16 (rom bus) (off2 .&. complement 1)) else rdRom32 (rom bus) (off2 .&. complement 3)
+                        when (not isPipeHit) $ do
+                            MV.unsafeWrite ps 2 1
+                            MV.unsafeWrite ps 3 thumbW
                         MV.unsafeWrite ps 4 (pc + stepBytes)
-                        MV.unsafeWrite ps 5 op1
-                        MV.unsafeWrite ps 6 op2
                         pure (op0, op2)
-                    else do
-                        op0 <- if isThumb then fromIntegral <$> read16 bus pc else read32 bus pc
-                        op1 <- if isThumb then fromIntegral <$> read16 bus (pc + stepBytes) else read32 bus (pc + stepBytes)
-                        op2 <- if isThumb then fromIntegral <$> read16 bus (pc + stepBytes * 2) else read32 bus (pc + stepBytes * 2)
-                        MV.unsafeWrite ps 2 1
-                        MV.unsafeWrite ps 3 thumbW
-                        MV.unsafeWrite ps 4 (pc + stepBytes)
-                        MV.unsafeWrite ps 5 op1
-                        MV.unsafeWrite ps 6 op2
-                        pure (op0, op2)
+                    else if isPipeHit
+                        then do
+                            op0 <- MV.unsafeRead ps 5
+                            op1 <- MV.unsafeRead ps 6
+                            op2 <- if isThumb then fromIntegral <$> read16 bus (pc + 4) else read32 bus (pc + 8)
+                            MV.unsafeWrite ps 4 (pc + stepBytes)
+                            MV.unsafeWrite ps 5 op1
+                            MV.unsafeWrite ps 6 op2
+                            pure (op0, op2)
+                        else do
+                            op0 <- if isThumb then fromIntegral <$> read16 bus pc else read32 bus pc
+                            op1 <- if isThumb then fromIntegral <$> read16 bus (pc + stepBytes) else read32 bus (pc + stepBytes)
+                            op2 <- if isThumb then fromIntegral <$> read16 bus (pc + stepBytes * 2) else read32 bus (pc + stepBytes * 2)
+                            MV.unsafeWrite ps 2 1
+                            MV.unsafeWrite ps 3 thumbW
+                            MV.unsafeWrite ps 4 (pc + stepBytes)
+                            MV.unsafeWrite ps 5 op1
+                            MV.unsafeWrite ps 6 op2
+                            pure (op0, op2)
 
             if isThumb
                 then do

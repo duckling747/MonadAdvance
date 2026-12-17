@@ -27,7 +27,24 @@ done
 iconutil -c icns icon.iconset -o "$APP/Contents/Resources/MonadAdvance.icns"
 rm -rf icon.iconset
 
-echo "==> Building Haskell binary"
+for llvm_bin in /opt/local/libexec/llvm-20/bin /opt/local/libexec/llvm-20/bin /opt/local/libexec/llvm-19/bin; do
+  if [ -x "$llvm_bin/opt" ]; then
+    export PATH="$llvm_bin:$PATH"
+    break
+  fi
+done
+if ! command -v opt >/dev/null 2>&1 && command -v brew >/dev/null 2>&1; then
+  for llvm_formula in llvm@20 llvm@20 llvm@19 llvm; do
+    LLVM_PREFIX="$(brew --prefix "$llvm_formula" 2>/dev/null || true)"
+    if [ -n "$LLVM_PREFIX" ] && [ -x "$LLVM_PREFIX/bin/opt" ]; then
+      export PATH="$LLVM_PREFIX/bin:$PATH"
+      break
+    fi
+  done
+fi
+
+command -v opt >/dev/null 2>&1 || { echo "Error: LLVM opt not found (install MacPorts llvm-20 or Homebrew llvm@20)"; exit 1; }
+echo "==> Building Haskell binary (LLVM: $(opt --version | head -n 1))"
 cabal build -O2 exe:monadadvance 2>&1 | sed 's/^/    /'
 cp -v "$(cabal list-bin exe:monadadvance)" "$APP/Contents/MacOS/$APP_EXEC" | sed 's/^/    /'
 chmod -v +w "$APP/Contents/MacOS/$APP_EXEC" | sed 's/^/    /'

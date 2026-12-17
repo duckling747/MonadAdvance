@@ -52,6 +52,7 @@ jobs:
           export PATH="/c/ghcup/bin:$MSYS_PREFIX/bin:$PATH"
           export PKG_CONFIG_PATH="$MSYS_PREFIX/lib/pkgconfig"
           cabal update
+          opt --version
           windres assets/monadadvance.rc -O coff -o assets/monadadvance_res.o
           cabal build -O2 exe:monadadvance --extra-include-dirs="$MSYS_PREFIX/include" --extra-lib-dirs="$MSYS_PREFIX/lib" --ghc-options="$PWD/assets/monadadvance_res.o"
           mkdir -p dist-win
@@ -74,7 +75,7 @@ jobs:
       - uses: actions/checkout@v5
 
       - name: Install SDL2 & dylibbundler
-        run: brew install sdl2 sdl3 dylibbundler
+        run: brew install sdl2 sdl3 dylibbundler llvm@20
 
       - name: Setup GHC & Cabal
         id: setup-haskell
@@ -93,6 +94,7 @@ jobs:
 
       - name: Test & Bundle MonadAdvance.app
         run: |
+          export PATH="$(brew --prefix llvm@20)/bin:$PATH"
           cabal update
           cabal test
           chmod +x bundle_me_into_a_mac_executable.sh

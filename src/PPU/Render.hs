@@ -17,7 +17,7 @@ import Data.Vector.Storable.Mutable qualified as SMV
 import Data.Vector.Unboxed.Mutable (IOVector)
 import Data.Vector.Unboxed.Mutable qualified as MV
 import Data.Word (Word8, Word16, Word32)
-import Memory.Bus (Bus(..), rdByteArr16)
+import Memory.Bus (Bus(..), rdByteArr16, rdByteArr32)
 import Data.IORef (readIORef)
 import qualified Data.Vector.Unboxed as UV
 
@@ -525,10 +525,28 @@ renderRegularBgLine bus bgColor bgPrio bgPresent winMask y bg = do
                                 byte <- MV.unsafeRead (vram bus) addr
                                 let nibble = if testBit px 0 then byte `shiftR` 4 else byte .&. 0xF
                                 pure (if nibble == 0 then 0 else palBank * 16 + fromIntegral nibble)
-                        when (colorIdx /= 0) $ do
-                            bgr <- (.&. 0x7FFF) <$> readPal16 bus colorIdx
-                            pushBgPixel bgColor bgPrio bgPresent x bgr prio bg
-                        goReg (x + 1) tileX entry
+                        if not useMosH && not hFlip && not is8bpp && inTileX == 0 && x <= 232
+                            then do
+                                let !rowAddr = (charBase + tileNum * 32 + py * 4) .&. 0xFFFC
+                                    !palBase = palBank * 16
+                                rowWord <- rdByteArr32 (vram bus) rowAddr
+                                let emit8 !k !w
+                                        | k == 8 = pure ()
+                                        | otherwise = do
+                                            let !nib = fromIntegral (w .&. 0xF) :: Int
+                                            when (nib /= 0) $ do
+                                                mk <- MV.unsafeRead winMask (x + k)
+                                                when (testBit mk bg) $ do
+                                                    bgr <- (.&. 0x7FFF) <$> readPal16 bus (palBase + nib)
+                                                    pushBgPixel bgColor bgPrio bgPresent (x + k) bgr prio bg
+                                            emit8 (k + 1) (w `shiftR` 4)
+                                emit8 0 rowWord
+                                goReg (x + 8) tileX entry
+                            else do
+                                when (colorIdx /= 0) $ do
+                                    bgr <- (.&. 0x7FFF) <$> readPal16 bus colorIdx
+                                    pushBgPixel bgColor bgPrio bgPresent x bgr prio bg
+                                goReg (x + 1) tileX entry
     goReg 0 (-1) 0
 
 renderAffineBgLine

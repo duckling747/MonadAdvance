@@ -288,7 +288,7 @@ runCycles cpu bus !isDraw !totalCycles = go totalCycles 0
                     let !takeStall = min remaining stalls
                         !acc'      = acc + takeStall
                     writeScalarInt (busScalars bus) 11 (stalls - takeStall)
-                    if acc' >= 64
+                    if acc' >= 128
                         then do
                             _ <- stepTimers bus (fromIntegral acc')
                             go (remaining - takeStall) 0
@@ -309,7 +309,7 @@ runCycles cpu bus !isDraw !totalCycles = go totalCycles 0
                                 else do
                                     let !used = max 1 cycles
                                         !acc' = acc + used
-                                    if acc' >= 64
+                                    if acc' >= 128
                                         then do
                                             _ <- stepTimers bus (fromIntegral acc')
                                             go (remaining - used) 0

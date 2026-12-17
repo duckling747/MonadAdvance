@@ -15,7 +15,7 @@ module Memory.Bus
     , writeSaveFile
     , memoryAccessCycles
     , readScalarInt, writeScalarInt, readScalarW64, writeScalarW64
-    , rdRom16, rdRom32, rdByteArr16
+    , rdRom16, rdRom32, rdByteArr16, rdByteArr32
     ) where
 
 import Cartridge (Cartridge(..), SaveType(..), SensorType(..))

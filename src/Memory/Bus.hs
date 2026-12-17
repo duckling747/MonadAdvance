@@ -635,8 +635,6 @@ write8 bus@Bus{..} addr val = case addr `shiftR` 24 of
                 writeBank = 1 - playBank
                 idx       = writeBank * 16 + fromIntegral (off - 0x90)
             MV.write waveRam idx val
-            when (not (testBit s3L 5)) $
-                MV.write waveRam (playBank * 16 + fromIntegral (off - 0x90)) val
         0x83 -> do
             MV.write ioRegs 0x83 (val .&. complement 0x88)
             when (testBit val 3) $ do
@@ -722,14 +720,13 @@ write8 bus@Bus{..} addr val = case addr `shiftR` 24 of
                     old <- MV.unsafeRead timersReload t
                     let newReload = (old .&. 0x00FF) .|. (fromIntegral val `shiftL` 8)
                     MV.unsafeWrite timersReload t newReload
-                2 -> MV.write ioRegs (fromIntegral off) val
-                _ -> do
-                    oldHigh <- MV.read ioRegs (fromIntegral off)
+                2 -> do
+                    oldCtrl <- MV.read ioRegs (fromIntegral off)
                     MV.write ioRegs (fromIntegral off) val
                     curMask <- readScalarInt busScalars 46
                     let !nextMask = if testBit val 7 then setBit curMask t else clearBit curMask t
                     writeScalarInt busScalars 46 nextMask
-                    if not (testBit oldHigh 7) && testBit val 7
+                    if not (testBit oldCtrl 7) && testBit val 7
                         then do
                             reload <- MV.unsafeRead timersReload t
                             let baseOff = 0x100 + t * 4
@@ -737,6 +734,7 @@ write8 bus@Bus{..} addr val = case addr `shiftR` 24 of
                             MV.write ioRegs (baseOff + 1) (fromIntegral (reload `shiftR` 8))
                             MV.unsafeWrite timersSub t 0
                         else pure ()
+                _ -> MV.write ioRegs (fromIntegral off) val
 
         0x129 -> do
             if testBit val 7

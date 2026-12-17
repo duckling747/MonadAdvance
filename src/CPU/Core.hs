@@ -353,7 +353,7 @@ stepCPU cpu bus = do
 
 {-# INLINE stepCPURegs #-}
 stepCPURegs :: CPU -> Bus -> Bool -> Word32 -> Word32 -> IO Int
-stepCPURegs cpu bus !isDraw !pcIn !flagsIn = do
+stepCPURegs cpu bus !_isDraw !pcIn !flagsIn = do
     isHalted <- readScalarInt (busScalars bus) 27
     if isHalted /= 0
         then pure 1
@@ -393,7 +393,7 @@ stepCPURegs cpu bus !isDraw !pcIn !flagsIn = do
             let isThumb = testBit flags 5
                 stepBytes = if isThumb then 2 else 4 :: Word32
                 region = fromIntegral (pc `shiftR` 24) :: Int
-            if not isDraw && region >= 0x08 && region <= 0x0C && (pc .&. 0x01FFFF00) /= 0
+            if region >= 0x08 && region <= 0x0C && (pc .&. 0x01FFFF00) /= 0
                 then if isThumb
                     then do
                         let !slot = fromIntegral ((pc `shiftR` 1) .&. 0x3FFF) :: Int

@@ -30,6 +30,7 @@ jobs:
             mingw-w64-ucrt-x86_64-sdl3
             mingw-w64-ucrt-x86_64-ntldd
             mingw-w64-ucrt-x86_64-llvm
+            mingw-w64-ucrt-x86_64-llvm
 
       - name: Setup GHC & Cabal
         id: setup-haskell

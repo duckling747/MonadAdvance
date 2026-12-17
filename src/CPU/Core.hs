@@ -10,6 +10,7 @@ module CPU.Core
     , getReg
     , setReg
     , stepCPU
+    , runCycles
     , triggerIRQ
     ) where
 
@@ -49,6 +50,7 @@ import Memory.Bus
     , write8
     , write16
     , write32
+    , stepTimers
     , readScalarInt, writeScalarInt, readScalarW64, writeScalarW64
     , rdRom16, rdRom32, rdByteArr16
     , memoryAccessCycles
@@ -270,6 +272,50 @@ finishStepCycles bus ps region fetchWait !baseCyc = do
                 MV.unsafeWrite ps 1 (fromIntegral (min 8 (pfAfterFetch + gained)))
             else MV.unsafeWrite ps 1 0
     pure (baseCyc + fetchWait)
+
+runCycles :: CPU -> Bus -> Bool -> Int -> IO ()
+runCycles cpu bus !isDraw !totalCycles = go totalCycles 0
+  where
+    go !remaining !acc
+        | remaining <= 0 =
+            when (acc > 0) $ do
+                _ <- stepTimers bus (fromIntegral acc)
+                pure ()
+        | otherwise = do
+            stalls <- readScalarInt (busScalars bus) 11
+            if stalls > 0
+                then do
+                    let !takeStall = min remaining stalls
+                        !acc'      = acc + takeStall
+                    writeScalarInt (busScalars bus) 11 (stalls - takeStall)
+                    if acc' >= 64
+                        then do
+                            _ <- stepTimers bus (fromIntegral acc')
+                            go (remaining - takeStall) 0
+                        else go (remaining - takeStall) acc'
+                else do
+                    isHalted <- readScalarInt (busScalars bus) 27
+                    if isHalted /= 0
+                        then do
+                            _ <- stepTimers bus (fromIntegral (acc + remaining))
+                            pure ()
+                        else do
+                            when isDraw $ writeScalarInt (busScalars bus) 13 (totalCycles - remaining)
+                            stepCPU cpu bus
+                            okInt  <- readScalarInt (busScalars bus) 14
+                            cycles <- readScalarInt (busScalars bus) 15
+                            if okInt == 0
+                                then when (acc > 0) $ do
+                                    _ <- stepTimers bus (fromIntegral acc)
+                                    pure ()
+                                else do
+                                    let !used = max 1 cycles
+                                        !acc' = acc + used
+                                    if acc' >= 64
+                                        then do
+                                            _ <- stepTimers bus (fromIntegral acc')
+                                            go (remaining - used) 0
+                                        else go (remaining - used) acc'
 
 {-# INLINE stepCPU #-}
 stepCPU :: CPU -> Bus -> IO ()

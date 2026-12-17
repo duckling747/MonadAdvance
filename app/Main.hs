@@ -3,7 +3,7 @@
 module Main (main) where
 
 import Cartridge (Cartridge(..), SensorType(..), loadCartridge)
-import CPU.Core (CPU, newCPU, stepCPU)
+import CPU.Core (CPU, newCPU, runCycles)
 import Control.Concurrent (forkOn, newEmptyMVar, newMVar, putMVar, takeMVar)
 import Control.Exception (SomeException, catch)
 import Control.Monad (forever, when, void)
@@ -23,7 +23,7 @@ import Foreign.Marshal.Alloc (mallocBytes, free)
 import Foreign.Marshal.Utils (copyBytes, with)
 import Foreign.Ptr (Ptr, castPtr, nullFunPtr, nullPtr, plusPtr)
 import Foreign.Storable (pokeElemOff)
-import Memory.Bus (Bus(..), loadSaveFile, newBus, raiseIrqFlag, readScalarInt, stepTimers, writeSaveFile, writeScalarInt, writeScalarW64)
+import Memory.Bus (Bus(..), loadSaveFile, newBus, raiseIrqFlag, writeSaveFile, writeScalarW64)
 import PPU.PPU (beginScanline, enterHBlank)
 import PPU.Render (RenderBuffers, newRenderBuffers)
 import SDL qualified
@@ -514,9 +514,9 @@ stepEmulatorFrame cpu bus savPath rbufs fb showGridRef events = do
             | ln >= 160 = pure ()
             | otherwise = do
                 beginScanline cpu bus rbufs fb (fromIntegral ln)
-                runLine True 1006
+                runCycles cpu bus True 1006
                 enterHBlank cpu bus rbufs fb (fromIntegral ln)
-                runLine False 226
+                runCycles cpu bus False 226
                 activeLoop (ln + 1)
     activeLoop (0 :: Int)
 
@@ -526,9 +526,9 @@ stepEmulatorFrame cpu bus savPath rbufs fb showGridRef events = do
             | ln >= 228 = pure ()
             | otherwise = do
                 beginScanline cpu bus rbufs fb (fromIntegral ln)
-                runLine False 960
+                runCycles cpu bus False 960
                 enterHBlank cpu bus rbufs fb (fromIntegral ln)
-                runLine False 272
+                runCycles cpu bus False 272
                 vblankLoop (ln + 1)
     vblankLoop (160 :: Int)
 
@@ -540,44 +540,6 @@ stepEmulatorFrame cpu bus savPath rbufs fb showGridRef events = do
 
     tEndStep <- RawTimer.getPerformanceCounter
     pure (tEndStep - tStep0)
-  where
-    runLine :: Bool -> Int -> IO ()
-    runLine isDraw totalCycles = go totalCycles 0
-      where
-        go remaining acc
-            | remaining <= 0 =
-                when (acc > 0) $ void $ stepTimers bus (fromIntegral acc)
-            | otherwise = do
-                stalls <- readScalarInt (busScalars bus) 11
-                if stalls > 0
-                    then do
-                        let takeStall = min remaining stalls
-                            acc'      = acc + takeStall
-                        writeScalarInt (busScalars bus) 11 (stalls - takeStall)
-                        if acc' >= 64
-                            then do
-                                _ <- stepTimers bus (fromIntegral acc')
-                                go (remaining - takeStall) 0
-                            else go (remaining - takeStall) acc'
-                    else do
-                        isHalted <- (/= 0) <$> readScalarInt (busScalars bus) 27
-                        if isHalted
-                            then void $ stepTimers bus (fromIntegral (acc + remaining))
-                            else do
-                                when isDraw $ writeScalarInt (busScalars bus) 13 (totalCycles - remaining)
-                                stepCPU cpu bus
-                                okInt <- readScalarInt (busScalars bus) 14
-                                cycles <- readScalarInt (busScalars bus) 15
-                                if okInt == 0
-                                    then when (acc > 0) $ void $ stepTimers bus (fromIntegral acc)
-                                    else do
-                                        let used = max 1 cycles
-                                            acc' = acc + used
-                                        if acc' >= 64
-                                            then do
-                                                _ <- stepTimers bus (fromIntegral acc')
-                                                go (remaining - used) 0
-                                            else go (remaining - used) acc'
 
 isQuitEvent :: SDL.EventPayload -> Bool
 isQuitEvent SDL.QuitEvent = True

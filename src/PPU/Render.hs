@@ -31,6 +31,7 @@ data RenderBuffers = RenderBuffers
     , rbObjSemi   :: {-# UNPACK #-} !(IOVector Word8)
     , rbObjWin    :: {-# UNPACK #-} !(IOVector Word8)
     , rbWinMask   :: {-# UNPACK #-} !(IOVector Word8)
+    , rbPalCache  :: {-# UNPACK #-} !(IOVector Word16)
     }
 
 newRenderBuffers :: IO RenderBuffers
@@ -43,6 +44,7 @@ newRenderBuffers = RenderBuffers
     <*> MV.replicate 240 0
     <*> MV.replicate 240 0
     <*> MV.replicate 240 0x3F
+    <*> MV.replicate 256 0
 
 -- | Precomputed 32,768-entry OKLab cone-response LUT (O(1) per pixel, zero runtime pow).
 {-# NOINLINE oklabLut #-}
@@ -124,7 +126,15 @@ renderScanlineRange bus RenderBuffers{..} fb y xStart xEnd =
             then forM_ [xStart .. xEnd - 1] $ \x ->
                 SMV.write fb (rowBase + x) 0xFFFFFFFF
         else do
-            backdrop <- (.&. 0x7FFF) <$> readPal16 bus 0
+            let palCache = rbPalCache
+                fillPal !palIdx
+                    | palIdx == 256 = pure ()
+                    | otherwise = do
+                        c <- (.&. 0x7FFF) <$> readPal16 bus palIdx
+                        MV.unsafeWrite palCache palIdx c
+                        fillPal (palIdx + 1)
+            fillPal 0
+            backdrop <- MV.unsafeRead palCache 0
 
             MV.set rbBgPresent 0
             MV.set rbObjPrio 4
@@ -152,28 +162,28 @@ renderScanlineRange bus RenderBuffers{..} fb y xStart xEnd =
 
             case bgMode of
                 0 -> do
-                    when (testBit dispcnt 8)  $ renderRegularBgLine bus bgColor bgPrio bgPresent winMask y 0
-                    when (testBit dispcnt 9)  $ renderRegularBgLine bus bgColor bgPrio bgPresent winMask y 1
-                    when (testBit dispcnt 10) $ renderRegularBgLine bus bgColor bgPrio bgPresent winMask y 2
-                    when (testBit dispcnt 11) $ renderRegularBgLine bus bgColor bgPrio bgPresent winMask y 3
+                    when (testBit dispcnt 8)  $ renderRegularBgLine bus palCache bgColor bgPrio bgPresent winMask y 0
+                    when (testBit dispcnt 9)  $ renderRegularBgLine bus palCache bgColor bgPrio bgPresent winMask y 1
+                    when (testBit dispcnt 10) $ renderRegularBgLine bus palCache bgColor bgPrio bgPresent winMask y 2
+                    when (testBit dispcnt 11) $ renderRegularBgLine bus palCache bgColor bgPrio bgPresent winMask y 3
 
                 1 -> do
                     forM_ [0, 1] $ \bg ->
                         if testBit dispcnt (8 + bg)
                             then renderRegularBgLine
-                                bus bgColor bgPrio bgPresent winMask y bg
+                                bus palCache bgColor bgPrio bgPresent winMask y bg
                             else pure ()
 
                     if testBit dispcnt 10
                         then renderAffineBgLine
-                            bus bgColor bgPrio bgPresent winMask y 2
+                            bus palCache bgColor bgPrio bgPresent winMask y 2
                         else pure ()
 
                 2 ->
                     forM_ [2, 3] $ \bg ->
                         if testBit dispcnt (8 + bg)
                             then renderAffineBgLine
-                                bus bgColor bgPrio bgPresent winMask y bg
+                                bus palCache bgColor bgPrio bgPresent winMask y bg
                             else pure ()
 
                 3 ->
@@ -459,9 +469,9 @@ applyObjWindowMask bus dispcnt y mask objWin = do
     goOw 0
 
 renderRegularBgLine
-    :: Bus -> IOVector Word16 -> IOVector Int -> IOVector Word8
+    :: Bus -> IOVector Word16 -> IOVector Word16 -> IOVector Int -> IOVector Word8
     -> IOVector Word8 -> Int -> Int -> IO ()
-renderRegularBgLine bus bgColor bgPrio bgPresent winMask y bg = do
+renderRegularBgLine bus palCache bgColor bgPrio bgPresent winMask y bg = do
     cnt  <- readIo16 bus (0x08 + bg * 2)
     hofs <- fromIntegral <$> readIo16 bus (0x10 + bg * 4) :: IO Int
     vofs <- fromIntegral <$> readIo16 bus (0x12 + bg * 4) :: IO Int
@@ -529,15 +539,15 @@ renderRegularBgLine bus bgColor bgPrio bgPresent winMask y bg = do
                                 let nibble = if testBit px 0 then byte `shiftR` 4 else byte .&. 0xF
                                 pure (if nibble == 0 then 0 else palBank * 16 + fromIntegral nibble)
                         when (colorIdx /= 0) $ do
-                            bgr <- (.&. 0x7FFF) <$> readPal16 bus colorIdx
+                            bgr <- MV.unsafeRead palCache colorIdx
                             pushBgPixel bgColor bgPrio bgPresent x bgr prio bg
                         goReg (x + 1) tileX entry
     goReg 0 (-1) 0
 
 renderAffineBgLine
-    :: Bus -> IOVector Word16 -> IOVector Int -> IOVector Word8
+    :: Bus -> IOVector Word16 -> IOVector Word16 -> IOVector Int -> IOVector Word8
     -> IOVector Word8 -> Int -> Int -> IO ()
-renderAffineBgLine bus bgColor bgPrio bgPresent winMask y bg = do
+renderAffineBgLine bus palCache bgColor bgPrio bgPresent winMask y bg = do
     cnt <- readIo16 bus (0x08 + bg * 2)
     mos <- readIo16 bus 0x4C
 
@@ -589,7 +599,7 @@ renderAffineBgLine bus bgColor bgPrio bgPresent winMask y bg = do
                         let pixAddr = (charBase + tileNum * 64 + inTileY * 8 + inTileX) .&. 0xFFFF
                         cIdx <- fromIntegral <$> MV.unsafeRead (vram bus) pixAddr
                         when (cIdx /= 0) $ do
-                            bgr <- (.&. 0x7FFF) <$> readPal16 bus cIdx
+                            bgr <- MV.unsafeRead palCache cIdx
                             pushBgPixel bgColor bgPrio bgPresent x bgr prio bg
                 goAff (x + 1)
     goAff 0

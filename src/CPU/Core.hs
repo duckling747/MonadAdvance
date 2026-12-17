@@ -1330,7 +1330,7 @@ executeSwi cpu bus pc instrLen num = do
             setReg cpu 15 nextPc
 
 lz77Decompress :: Bus -> Word32 -> Word32 -> Bool -> IO ()
-lz77Decompress bus src0 dst0 isVram16 = do
+lz77Decompress bus src0 dst0 _isVram16 = do
     header <- read32 bus src0
     let totalLen = header `shiftR` 8
         endDst = dst0 + totalLen
@@ -1363,7 +1363,7 @@ lz77Decompress bus src0 dst0 isVram16 = do
 
         writeLzByte :: Word32 -> Word8 -> IO ()
         writeLzByte address byte
-            | isVram16 && (address `shiftR` 24) == 0x06 = do
+            | (address `shiftR` 24) == 0x06 = do
                 let rawOffset = fromIntegral (address .&. 0x1FFFF)
                     offset =
                         if rawOffset >= 0x18000
@@ -1376,8 +1376,8 @@ lz77Decompress bus src0 dst0 isVram16 = do
 
 
 writeDecompByte :: Bus -> Bool -> Word32 -> Word8 -> IO ()
-writeDecompByte bus isVram16 address byte
-    | isVram16 && (address `shiftR` 24) == 0x06 = do
+writeDecompByte bus _isVram16 address byte
+    | (address `shiftR` 24) == 0x06 = do
         let rawOffset = fromIntegral (address .&. 0x1FFFF)
             offset = if rawOffset >= 0x18000 then rawOffset - 0x8000 else rawOffset
         MV.unsafeWrite (vram bus) offset byte

@@ -612,6 +612,7 @@ updateJoypad Bus{..} showGridRef events = do
         curGrid <- readIORef showGridRef
         writeIORef showGridRef (not curGrid)
 
+
     case cartSensorType of
         SensorSolar -> do
             when (elem SDL.ScancodeLeftBracket pressedScancodes) $ do

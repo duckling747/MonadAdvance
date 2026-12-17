@@ -279,6 +279,10 @@ newBus cart = do
     MV.write waitStates 15 4
     MV.write waitStates 16 0
     MV.write waitStates 17 2
+    MV.write ioRegs 0x21  0x01 -- BG2PA default 0x0100 (1.0)
+    MV.write ioRegs 0x27  0x01 -- BG2PD default 0x0100 (1.0)
+    MV.write ioRegs 0x31  0x01 -- BG3PA default 0x0100 (1.0)
+    MV.write ioRegs 0x37  0x01 -- BG3PD default 0x0100 (1.0)
     MV.write ioRegs 0x88  0x00
     MV.write ioRegs 0x89  0x02 -- SOUNDBIAS default 0x0200
     MV.write ioRegs 0x130 0xFF
@@ -1238,7 +1242,15 @@ stepPsgEnvelopes bus@Bus{..} cycles = do
 
 stepAudioMixer :: Bus -> Word32 -> IO ()
 stepAudioMixer bus@Bus{..} cycles = do
-    stepPsgEnvelopes bus cycles
+    lSub0  <- fromIntegral <$> readScalarW64 busScalars 24 :: IO Word32
+    swSub0 <- fromIntegral <$> readScalarW64 busScalars 25 :: IO Word32
+    evSub0 <- fromIntegral <$> readScalarW64 busScalars 26 :: IO Word32
+    if lSub0 + cycles >= 65536 || swSub0 + cycles >= 131072 || evSub0 + cycles >= 262144
+        then stepPsgEnvelopes bus cycles
+        else do
+            writeScalarW64 busScalars 24 (fromIntegral (lSub0 + cycles))
+            writeScalarW64 busScalars 25 (fromIntegral (swSub0 + cycles))
+            writeScalarW64 busScalars 26 (fromIntegral (evSub0 + cycles))
 
     sub     <- fromIntegral <$> readScalarW64 busScalars 23 :: IO Word32
     rateNum <- fromIntegral <$> readScalarW64 busScalars 22 :: IO Word32

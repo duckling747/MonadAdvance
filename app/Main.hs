@@ -22,7 +22,7 @@ import Foreign.C.String (peekCString)
 import Foreign.Marshal.Alloc (mallocBytes, free)
 import Foreign.Marshal.Utils (copyBytes, with)
 import Foreign.Ptr (Ptr, castPtr, nullFunPtr, nullPtr, plusPtr)
-import Foreign.Storable (pokeElemOff)
+import Foreign.Storable (peekElemOff, pokeElemOff)
 import Memory.Bus (Bus(..), slotAudioBufLen, readSlotInt, writeSlotInt, readScalarInt, writeScalarInt, loadSaveFile, newBus, raiseIrqFlag, writeSaveFile, writeScalarW64)
 import PPU.PPU (beginScanline, enterHBlank)
 import PPU.Render (RenderBuffers, newRenderBuffers)
@@ -228,39 +228,52 @@ runEmulatorApp initialRomPath = do
                     countChanged (i + 16) (if c /= p then acc + 1 else acc)
         changedSamples <- countChanged 0 (0 :: Int)
         let !isPanning = changedSamples > 360
+            blendPair !c !p1 !p2 = do
+                let !cR  = fromIntegral ((c  `shiftR` 16) .&. 0xFF) :: Int
+                    !cG  = fromIntegral ((c  `shiftR` 8)  .&. 0xFF) :: Int
+                    !cB  = fromIntegral (c   .&. 0xFF) :: Int
+                    !p1R = fromIntegral ((p1 `shiftR` 16) .&. 0xFF) :: Int
+                    !p1G = fromIntegral ((p1 `shiftR` 8)  .&. 0xFF) :: Int
+                    !p1B = fromIntegral (p1  .&. 0xFF) :: Int
+                    !p2R = fromIntegral ((p2 `shiftR` 16) .&. 0xFF) :: Int
+                    !p2G = fromIntegral ((p2 `shiftR` 8)  .&. 0xFF) :: Int
+                    !p2B = fromIntegral (p2  .&. 0xFF) :: Int
+                    !diff = abs (cR - p1R) + abs (cG - p1G) + abs (cB - p1B)
+                    !(# w0, w1, w2 #)
+                        | isPanning  = (# 14, 2, 0 #)
+                        | diff > 180 = (# 8, 8, 0 #)
+                        | otherwise  = (# 6, 7, 3 #)
+                    !oR = UV.unsafeIndex sqrtLut (((cR * cR * w0 + p1R * p1R * w1 + p2R * p2R * w2) + 8) `shiftR` 4)
+                    !oG = UV.unsafeIndex sqrtLut (((cG * cG * w0 + p1G * p1G * w1 + p2G * p2G * w2) + 8) `shiftR` 4)
+                    !oB = UV.unsafeIndex sqrtLut (((cB * cB * w0 + p1B * p1B * w1 + p2B * p2B * w2) + 8) `shiftR` 4)
+                pure (0xFF000000 .|. (oR `shiftL` 16) .|. (oG `shiftL` 8) .|. oB)
             perceptualBlend !idx !anyDiff
                 | idx == 38400 = pure anyDiff
                 | otherwise = do
-                    cur   <- SMV.unsafeRead blendInFb idx
-                    prev1 <- SMV.unsafeRead prevFb idx
-                    prev2 <- SMV.unsafeRead prevFb2 idx
-                    if cur == prev1 && prev1 == prev2
+                    let !qIdx = idx `shiftR` 1
+                    c64  <- SMV.unsafeWith blendInFb $ \p -> peekElemOff (castPtr p :: Ptr Word64) qIdx
+                    p164 <- SMV.unsafeWith prevFb    $ \p -> peekElemOff (castPtr p :: Ptr Word64) qIdx
+                    p264 <- SMV.unsafeWith prevFb2   $ \p -> peekElemOff (castPtr p :: Ptr Word64) qIdx
+                    if c64 == p164 && p164 == p264
                         then do
-                            SMV.unsafeWrite outFb idx cur
-                            perceptualBlend (idx + 1) anyDiff
+                            SMV.unsafeWith outFb $ \p -> pokeElemOff (castPtr p :: Ptr Word64) qIdx c64
+                            perceptualBlend (idx + 2) anyDiff
                         else do
-                            let !cR  = fromIntegral ((cur   `shiftR` 16) .&. 0xFF) :: Int
-                                !cG  = fromIntegral ((cur   `shiftR` 8)  .&. 0xFF) :: Int
-                                !cB  = fromIntegral (cur   .&. 0xFF) :: Int
-                                !p1R = fromIntegral ((prev1 `shiftR` 16) .&. 0xFF) :: Int
-                                !p1G = fromIntegral ((prev1 `shiftR` 8)  .&. 0xFF) :: Int
-                                !p1B = fromIntegral (prev1 .&. 0xFF) :: Int
-                                !p2R = fromIntegral ((prev2 `shiftR` 16) .&. 0xFF) :: Int
-                                !p2G = fromIntegral ((prev2 `shiftR` 8)  .&. 0xFF) :: Int
-                                !p2B = fromIntegral (prev2 .&. 0xFF) :: Int
-                                !diff = abs (cR - p1R) + abs (cG - p1G) + abs (cB - p1B)
-                                !(# w0, w1, w2 #)
-                                    | isPanning  = (# 14, 2, 0 #)
-                                    | diff > 180 = (# 8, 8, 0 #)
-                                    | otherwise  = (# 6, 7, 3 #)
-                                !oR = UV.unsafeIndex sqrtLut (((cR * cR * w0 + p1R * p1R * w1 + p2R * p2R * w2) + 8) `shiftR` 4)
-                                !oG = UV.unsafeIndex sqrtLut (((cG * cG * w0 + p1G * p1G * w1 + p2G * p2G * w2) + 8) `shiftR` 4)
-                                !oB = UV.unsafeIndex sqrtLut (((cB * cB * w0 + p1B * p1B * w1 + p2B * p2B * w2) + 8) `shiftR` 4)
-                                !outPx = 0xFF000000 .|. (oR `shiftL` 16) .|. (oG `shiftL` 8) .|. oB
-                            SMV.unsafeWrite prevFb2 idx prev1
-                            SMV.unsafeWrite prevFb idx cur
-                            SMV.unsafeWrite outFb idx outPx
-                            perceptualBlend (idx + 1) True
+                            curA   <- SMV.unsafeRead blendInFb idx
+                            prev1A <- SMV.unsafeRead prevFb idx
+                            prev2A <- SMV.unsafeRead prevFb2 idx
+                            outA   <- blendPair curA prev1A prev2A
+                            SMV.unsafeWrite prevFb2 idx prev1A
+                            SMV.unsafeWrite prevFb idx curA
+                            SMV.unsafeWrite outFb idx outA
+                            curB   <- SMV.unsafeRead blendInFb (idx + 1)
+                            prev1B <- SMV.unsafeRead prevFb (idx + 1)
+                            prev2B <- SMV.unsafeRead prevFb2 (idx + 1)
+                            outB   <- blendPair curB prev1B prev2B
+                            SMV.unsafeWrite prevFb2 (idx + 1) prev1B
+                            SMV.unsafeWrite prevFb (idx + 1) curB
+                            SMV.unsafeWrite outFb (idx + 1) outB
+                            perceptualBlend (idx + 2) True
         frameDirty <- perceptualBlend 0 False
         wasDirty   <- readIORef prevDirtyRef
         writeIORef prevDirtyRef frameDirty

@@ -182,6 +182,18 @@ readSlotW32 Bus{..} (ScalarSlot i) = fromIntegral <$> MV.unsafeRead busScalars i
 writeSlotW32 :: Bus -> ScalarSlot -> Word32 -> IO ()
 writeSlotW32 Bus{..} (ScalarSlot i) x = MV.unsafeWrite busScalars i (fromIntegral x)
 
+{-# INLINE bumpBgGen #-}
+bumpBgGen :: MV.IOVector Word64 -> IO ()
+bumpBgGen v = do
+    g <- MV.unsafeRead v 15
+    MV.unsafeWrite v 15 (g + 1)
+
+{-# INLINE modifyIwramGen #-}
+modifyIwramGen :: MV.IOVector Word64 -> IO ()
+modifyIwramGen v = do
+    g <- MV.unsafeRead v 47
+    MV.unsafeWrite v 47 (g + 1)
+
 {-# INLINE readScalarW64 #-}
 readScalarW64 :: MV.IOVector Word64 -> Int -> IO Word64
 readScalarW64 = MV.unsafeRead
@@ -564,7 +576,7 @@ read32 bus@Bus{..} addr =
 write8 :: Bus -> Word32 -> Word8 -> IO ()
 write8 bus@Bus{..} addr val = case addr `shiftR` 24 of
     0x02 -> MV.unsafeWrite ewram (fromIntegral (addr .&. 0x3FFFF)) val
-    0x03 -> MV.unsafeWrite iwram (fromIntegral (addr .&. 0x7FFF)) val
+    0x03 -> MV.unsafeWrite iwram (fromIntegral (addr .&. 0x7FFF)) val >> modifyIwramGen busScalars
     0x04 -> case addr .&. 0xFFFFFF of
         0x63 -> do
             MV.write ioRegs 0x63 val
@@ -810,6 +822,7 @@ write8 bus@Bus{..} addr val = case addr `shiftR` 24 of
         _ -> pure ()
     0x05 -> do
         flushPpuMidScanline bus
+        bumpBgGen busScalars
         let off = fromIntegral (addr .&. 0x3FE)
         MV.unsafeWrite palette off val
         MV.unsafeWrite palette (off + 1) val
@@ -820,6 +833,7 @@ write8 bus@Bus{..} addr val = case addr `shiftR` 24 of
             off      = vramOffset (addr .&. complement 1)
         when (off < objStart) $ do
             flushPpuMidScanline bus
+            bumpBgGen busScalars
             MV.unsafeWrite vram off val
             MV.unsafeWrite vram (off + 1) val
     0x07 -> pure ()
@@ -862,9 +876,9 @@ write16 bus@Bus{..} addr val =
             let shiftAmt = fromIntegral (addr .&. 1) * 8
             in write8 bus addr (fromIntegral ((val `shiftR` shiftAmt) .&. 0xFF))
         0x02 -> wrByteArr16 ewram (fromIntegral (aligned .&. 0x3FFFF)) val
-        0x03 -> wrByteArr16 iwram (fromIntegral (aligned .&. 0x7FFF)) val
-        0x05 -> flushPpuMidScanline bus >> wrByteArr16 palette (fromIntegral (aligned .&. 0x3FE)) val
-        0x06 -> flushPpuMidScanline bus >> wrByteArr16 vram (vramOffset aligned) val
+        0x03 -> wrByteArr16 iwram (fromIntegral (aligned .&. 0x7FFF)) val >> modifyIwramGen busScalars
+        0x05 -> flushPpuMidScanline bus >> bumpBgGen busScalars >> wrByteArr16 palette (fromIntegral (aligned .&. 0x3FE)) val
+        0x06 -> flushPpuMidScanline bus >> bumpBgGen busScalars >> wrByteArr16 vram (vramOffset aligned) val
         0x07 -> flushPpuMidScanline bus >> wrByteArr16 oam (fromIntegral (aligned .&. 0x3FE)) val
         r | r >= 0x08 && r <= 0x0D
             && (aligned == 0x080000C4 || aligned == 0x080000C6 || aligned == 0x080000C8) ->
@@ -952,9 +966,9 @@ write32 bus@Bus{..} addr val =
             let shiftAmt = fromIntegral (addr .&. 3) * 8
             in write8 bus addr (fromIntegral ((val `shiftR` shiftAmt) .&. 0xFF))
         0x02 -> wrByteArr32 ewram (fromIntegral (aligned .&. 0x3FFFF)) val
-        0x03 -> wrByteArr32 iwram (fromIntegral (aligned .&. 0x7FFF)) val
-        0x05 -> flushPpuMidScanline bus >> wrByteArr32 palette (fromIntegral (aligned .&. 0x3FC)) val
-        0x06 -> flushPpuMidScanline bus >> wrByteArr32 vram (vramOffset aligned) val
+        0x03 -> wrByteArr32 iwram (fromIntegral (aligned .&. 0x7FFF)) val >> modifyIwramGen busScalars
+        0x05 -> flushPpuMidScanline bus >> bumpBgGen busScalars >> wrByteArr32 palette (fromIntegral (aligned .&. 0x3FC)) val
+        0x06 -> flushPpuMidScanline bus >> bumpBgGen busScalars >> wrByteArr32 vram (vramOffset aligned) val
         0x07 -> flushPpuMidScanline bus >> wrByteArr32 oam (fromIntegral (aligned .&. 0x3FC)) val
         _ -> case aligned of
             0x040000A0 -> pushWord fifoABuf slotFifoATail slotFifoACount

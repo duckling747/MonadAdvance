@@ -5,7 +5,8 @@ shopt -s nullglob
 if [[ "${GITHUB_REF_NAME:-}" == v* ]]; then
   VERSION="${GITHUB_REF_NAME#v}"
 else
-  VERSION="1.1.0.2"
+  VERSION="$(awk '/^version:/{print $2; exit}' monadadvance.cabal)"
+  VERSION="${VERSION:-2.2.0.0}"
 fi
 APP="MonadAdvance.app"
 APP_EXEC="MonadAdvance"
@@ -31,7 +32,7 @@ cabal build -O2 exe:monadadvance 2>&1 | sed 's/^/    /'
 cp -v "$(cabal list-bin exe:monadadvance)" "$APP/Contents/MacOS/$APP_EXEC" | sed 's/^/    /'
 chmod -v +w "$APP/Contents/MacOS/$APP_EXEC" | sed 's/^/    /'
 
-echo "==> Bundling SDL2 into Contents/Frameworks"
+echo "==> Bundling SDL2 & SDL3 into Contents/Frameworks"
 dylibbundler -od -b \
   -x "$APP/Contents/MacOS/$APP_EXEC" \
   -d "$APP/Contents/Frameworks/" \
@@ -42,8 +43,12 @@ if [ -f "$SDL3_LIB" ]; then
   cp -L "$SDL3_LIB" "$APP/Contents/Frameworks/libSDL3.dylib"
   chmod 755 "$APP/Contents/Frameworks/libSDL3.dylib"
   install_name_tool -id @loader_path/libSDL3.dylib "$APP/Contents/Frameworks/libSDL3.dylib"
-  rm -f "$APP/Contents/Frameworks/libSDL3.0.dylib"
+  if [ -f "$APP/Contents/Frameworks/libSDL3.0.dylib" ]; then
+    install_name_tool -change @executable_path/../Frameworks/libSDL3.0.dylib @executable_path/../Frameworks/libSDL3.dylib "$APP/Contents/MacOS/$APP_EXEC" 2>/dev/null || true
+    rm -f "$APP/Contents/Frameworks/libSDL3.0.dylib"
+  fi
 fi
+install_name_tool -add_rpath @executable_path/../Frameworks "$APP/Contents/MacOS/$APP_EXEC" 2>/dev/null || true
 
 echo "==> Verifying linked libraries & detecting minimum macOS version"
 otool -L "$APP/Contents/MacOS/$APP_EXEC" | sed 's/^/    /'

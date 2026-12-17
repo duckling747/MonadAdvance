@@ -73,7 +73,7 @@ jobs:
       - uses: actions/checkout@v5
 
       - name: Install SDL2 & dylibbundler
-        run: brew install sdl2 dylibbundler
+        run: brew install sdl2 sdl3 dylibbundler
 
       - name: Setup GHC & Cabal
         id: setup-haskell

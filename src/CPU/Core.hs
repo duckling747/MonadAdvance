@@ -50,7 +50,7 @@ import Memory.Bus
     , write16
     , write32
     , readScalarInt, writeScalarInt, readScalarW64, writeScalarW64
-    , rdRom16, rdRom32
+    , rdRom16, rdRom32, rdByteArr16
     , memoryAccessCycles
     )
 
@@ -278,18 +278,17 @@ stepCPU cpu bus = do
     if isHalted /= 0
         then writeScalarInt (busScalars bus) 14 1 >> writeScalarInt (busScalars bus) 15 1
         else do
-            flags0 <- MV.unsafeRead (cpsr cpu) 0
-            when (not (testBit flags0 7)) $ do
-                imeB <- MV.unsafeRead (ioRegs bus) 0x208
-                when (testBit imeB 0) $ do
-                    ifL <- MV.unsafeRead (ioRegs bus) 0x202
-                    ifH <- MV.unsafeRead (ioRegs bus) 0x203
-                    when ((ifL .|. ifH) /= 0) $ do
-                        ieL <- MV.unsafeRead (ioRegs bus) 0x200
-                        ieH <- MV.unsafeRead (ioRegs bus) 0x201
-                        let activeL = ieL .&. ifL
-                            activeH = ieH .&. ifH
-                        when ((activeL .|. activeH) /= 0) $ do
+            if16 <- rdByteArr16 (ioRegs bus) 0x202
+            when (if16 /= 0) $ do
+                flags0 <- MV.unsafeRead (cpsr cpu) 0
+                when (not (testBit flags0 7)) $ do
+                    imeB <- MV.unsafeRead (ioRegs bus) 0x208
+                    when (testBit imeB 0) $ do
+                        ie16 <- rdByteArr16 (ioRegs bus) 0x200
+                        let active16 = ie16 .&. if16
+                        when (active16 /= 0) $ do
+                            let activeL = fromIntegral active16
+                                activeH = fromIntegral (active16 `shiftR` 8)
                             bL <- read8 bus 0x03007FF8
                             bH <- read8 bus 0x03007FF9
                             write8 bus 0x03007FF8 (bL .|. activeL)

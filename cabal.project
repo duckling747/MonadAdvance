@@ -67,9 +67,14 @@ if os(osx)
 if os(windows)
   program-options
     ghc-options:
+      -fasm
+      -optc-O2
+      -mavx2
+      -mbmi2
+      -mfma
+      -msse4.2
       -fexcess-precision
       -funbox-strict-fields
-      -optc-O2
       -Wall
       -Wcompat
       -Wincomplete-uni-patterns

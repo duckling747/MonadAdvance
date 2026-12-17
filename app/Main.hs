@@ -22,7 +22,7 @@ import Foreign.Marshal.Alloc (mallocBytes, free)
 import Foreign.Marshal.Utils (with)
 import Foreign.Ptr (Ptr, castPtr, nullFunPtr, nullPtr)
 import Foreign.Storable (pokeElemOff)
-import Memory.Bus (Bus(..), loadSaveFile, newBus, raiseIrqFlag, readScalarInt, stepTimers, writeSaveFile, writeScalarInt)
+import Memory.Bus (Bus(..), loadSaveFile, newBus, raiseIrqFlag, readScalarInt, stepTimers, writeSaveFile, writeScalarInt, writeScalarW64)
 import PPU.PPU (beginScanline, enterHBlank)
 import PPU.Render (RenderBuffers, newRenderBuffers)
 import SDL qualified
@@ -204,8 +204,6 @@ runEmulatorApp initialRomPath = do
     prevFb     <- SMV.replicate (240 * 160) 0
     prevFb2    <- SMV.replicate (240 * 160) 0
     rbufs      <- newRenderBuffers
-    fbBytesPtr <- mallocBytes (240 * 160 * 4)
-    fbBytes    <- unsafePackCStringLen (fbBytesPtr, 240 * 160 * 4)
 
     let extractDroppedFile :: SDL.Event -> IO (Maybe FilePath)
         extractDroppedFile ev = case SDL.eventPayload ev of
@@ -254,9 +252,10 @@ runEmulatorApp initialRomPath = do
 
             case mSessNow of
                 Just EmuSession{..} -> do
-                    when (not menuOpen) $
-                        stepEmulatorFrame sessCpu sessBus sessSavPath rbufs fb prevFb prevFb2 fbBytesPtr showGridRef events
-                    SDL.updateTexture texture Nothing fbBytes (240 * 4)
+                    when (not menuOpen) $ do
+                        (texPtr, _pitch) <- SDL.lockTexture texture Nothing
+                        stepEmulatorFrame sessCpu sessBus sessSavPath rbufs fb prevFb prevFb2 texPtr showGridRef events
+                        SDL.unlockTexture texture
                     SDL.copy renderer texture Nothing Nothing
                     showGrid <- readIORef showGridRef
                     when showGrid $
@@ -338,13 +337,17 @@ runEmulatorApp initialRomPath = do
                             when (sampleCount > 0) $
                                 SMV.unsafeWith (audioBuf sessBus) $ \ptr ->
                                     void $ RawAudio.queueAudio audioDev (castPtr ptr) (fromIntegral (sampleCount * 4))
-                            writeIORef (audioRateNum sessBus) 375
                             let syncLoop = do
                                     q <- RawAudio.getQueuedAudioSize audioDev
-                                    when (q > 32768) $ do
+                                    when (q > 16384) $ do
                                         SDL.delay 1
                                         syncLoop
                             syncLoop
+                            qNow <- RawAudio.getQueuedAudioSize audioDev
+                            let !targetBytes = 12288 :: Int
+                                !errBytes    = fromIntegral qNow - targetBytes
+                                !adj         = max (-4) (min 4 (errBytes `div` 2048))
+                            writeScalarW64 (busScalars sessBus) 22 (fromIntegral (375 - adj))
                         else cap60Fps frameStart
                 _ -> cap60Fps frameStart
 
@@ -367,7 +370,6 @@ runEmulatorApp initialRomPath = do
     SDL.destroyTexture texture
     SDL.destroyRenderer renderer
     SDL.destroyWindow window
-    free fbBytesPtr
     SDL.quit
     disableHighResTimer
 
@@ -423,8 +425,6 @@ stepEmulatorFrame cpu bus savPath rbufs fb prevFb prevFb2 fbBytesPtr showGridRef
                 cur   <- SMV.unsafeRead fb idx
                 prev1 <- SMV.unsafeRead prevFb idx
                 prev2 <- SMV.unsafeRead prevFb2 idx
-                SMV.unsafeWrite prevFb2 idx prev1
-                SMV.unsafeWrite prevFb idx cur
                 let !outPx
                         | cur == prev1 && prev1 == prev2 = cur
                         | otherwise =
@@ -446,6 +446,9 @@ stepEmulatorFrame cpu bus savPath rbufs fb prevFb prevFb2 fbBytesPtr showGridRef
                                 !oG = UV.unsafeIndex sqrtLut (((cG * cG * w0 + p1G * p1G * w1 + p2G * p2G * w2) + 8) `shiftR` 4)
                                 !oB = UV.unsafeIndex sqrtLut (((cB * cB * w0 + p1B * p1B * w1 + p2B * p2B * w2) + 8) `shiftR` 4)
                             in 0xFF000000 .|. (oR `shiftL` 16) .|. (oG `shiftL` 8) .|. oB
+                when (cur /= prev1 || prev1 /= prev2) $ do
+                    SMV.unsafeWrite prevFb2 idx prev1
+                    SMV.unsafeWrite prevFb idx cur
                 pokeElemOff (castPtr fbBytesPtr :: Ptr Word32) idx outPx
                 perceptualBlend (idx + 1)
     perceptualBlend 0

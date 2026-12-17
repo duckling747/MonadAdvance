@@ -88,7 +88,7 @@ executable monadadvance
     other-modules:
         UI
         IconData
-    ghc-options:      -rtsopts "-with-rtsopts=-A4M -H32m -M64m -I0"
+    ghc-options:      -rtsopts "-with-rtsopts=-A16M -H64m -I0"
     build-depends:
         base ^>=4.22.0.0,
         bytestring >= 0.12.2 && < 0.13,

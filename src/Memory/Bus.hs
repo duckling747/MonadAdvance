@@ -1475,8 +1475,8 @@ stepAudioMixer bus@Bus{..} cycles = do
                             !shapedL   = fusedL * (1.0 + 0.45 * onsetL)
                             !shapedR   = fusedR * (1.0 + 0.45 * onsetR)
                             softClip x
-                                | x >  0.88 =  0.88 + 0.12 * tanh ((x - 0.88) / 0.12)
-                                | x < -0.88 = -0.88 - 0.12 * tanh ((-x - 0.88) / 0.12)
+                                | x >  0.88 = let !y = (x - 0.88) / 0.12 in  0.88 + 0.12 * (y / (1.0 + y))
+                                | x < -0.88 = let !y = (-x - 0.88) / 0.12 in -0.88 - 0.12 * (y / (1.0 + y))
                                 | otherwise = x
                             !outL     = softClip shapedL
                             !outR     = softClip shapedR

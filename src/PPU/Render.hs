@@ -24,10 +24,10 @@ import qualified Data.Vector.Unboxed as UV
 
 data RenderBuffers = RenderBuffers
     { rbBgColor   :: {-# UNPACK #-} !(IOVector Word16)
-    , rbBgPrio    :: {-# UNPACK #-} !(IOVector Int)
+    , rbBgPrio    :: {-# UNPACK #-} !(IOVector Word8)
     , rbBgPresent :: {-# UNPACK #-} !(IOVector Word8)
     , rbObjColor  :: {-# UNPACK #-} !(IOVector Word16)
-    , rbObjPrio   :: {-# UNPACK #-} !(IOVector Int)
+    , rbObjPrio   :: {-# UNPACK #-} !(IOVector Word8)
     , rbObjSemi   :: {-# UNPACK #-} !(IOVector Word8)
     , rbObjWin    :: {-# UNPACK #-} !(IOVector Word8)
     , rbWinMask   :: {-# UNPACK #-} !(IOVector Word8)
@@ -362,9 +362,9 @@ renderScanlineRange bus RenderBuffers{..} fb y xStart xEnd =
 -- Store a BG candidate independently. No other BG can overwrite it.
 pushBgPixel
     :: IOVector Word16
-    -> IOVector Int
     -> IOVector Word8
-    -> Int -> Word16 -> Int -> Int -> IO ()
+    -> IOVector Word8
+    -> Int -> Word16 -> Word8 -> Int -> IO ()
 pushBgPixel bgColor bgPrio bgPresent x col prio layer = do
     let !i = layer * 240 + x
     MV.unsafeWrite bgColor i col
@@ -456,7 +456,7 @@ applyObjWindowMask bus dispcnt y mask objWin = do
     goOw 0
 
 renderRegularBgLine
-    :: Bus -> IOVector Word16 -> IOVector Int -> IOVector Word8
+    :: Bus -> IOVector Word16 -> IOVector Word8 -> IOVector Word8
     -> IOVector Word8 -> Int -> Int -> IO ()
 renderRegularBgLine bus bgColor bgPrio bgPresent winMask y bg = do
     cnt  <- readIo16 bus (0x08 + bg * 2)
@@ -464,7 +464,7 @@ renderRegularBgLine bus bgColor bgPrio bgPresent winMask y bg = do
     vofs <- fromIntegral <$> readIo16 bus (0x12 + bg * 4) :: IO Int
 
     mos <- readIo16 bus 0x4C
-    let prio       = fromIntegral (cnt .&. 0x3) :: Int
+    let prio       = fromIntegral (cnt .&. 0x3) :: Word8
         mosEn      = testBit cnt 6
         bgMosH     = fromIntegral (mos .&. 0xF) + 1 :: Int
         bgMosV     = fromIntegral ((mos `shiftR` 4) .&. 0xF) + 1 :: Int
@@ -532,13 +532,13 @@ renderRegularBgLine bus bgColor bgPrio bgPresent winMask y bg = do
     goReg 0 (-1) 0
 
 renderAffineBgLine
-    :: Bus -> IOVector Word16 -> IOVector Int -> IOVector Word8
+    :: Bus -> IOVector Word16 -> IOVector Word8 -> IOVector Word8
     -> IOVector Word8 -> Int -> Int -> IO ()
 renderAffineBgLine bus bgColor bgPrio bgPresent winMask y bg = do
     cnt <- readIo16 bus (0x08 + bg * 2)
     mos <- readIo16 bus 0x4C
 
-    let prio       = fromIntegral (cnt .&. 0x3) :: Int
+    let prio       = fromIntegral (cnt .&. 0x3) :: Word8
         mosEn      = testBit cnt 6
         bgMosH     = fromIntegral (mos .&. 0xF) + 1 :: Int
         bgMosV     = fromIntegral ((mos `shiftR` 4) .&. 0xF) + 1 :: Int
@@ -593,7 +593,7 @@ renderAffineBgLine bus bgColor bgPrio bgPresent winMask y bg = do
 
 
 renderObjLine
-    :: Bus -> IOVector Word16 -> IOVector Int
+    :: Bus -> IOVector Word16 -> IOVector Word8
     -> IOVector Word8 -> IOVector Word8 -> Word16 -> Int -> IO ()
 renderObjLine bus objColor objPrio objSemi objWin dispcnt y = do
     mos <- readIo16 bus 0x4C
@@ -654,7 +654,7 @@ renderObjLine bus objColor objPrio objSemi objWin dispcnt y = do
                             gfxMode = (attr0 `shiftR` 10) .&. 0x3
                             is8bpp  = testBit attr0 13
                             baseTile = let n = fromIntegral (attr2 .&. 0x3FF) in if is8bpp then n .&. complement 1 else n
-                            prio = fromIntegral ((attr2 `shiftR` 10) .&. 0x3) :: Int
+                            prio = fromIntegral ((attr2 `shiftR` 10) .&. 0x3) :: Word8
                             palBank = fromIntegral ((attr2 `shiftR` 12) .&. 0xF) :: Int
                             tilesPerRow = w `shiftR` 3
                         (pa, pb, pc, pd) <-

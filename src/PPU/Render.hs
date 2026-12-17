@@ -237,29 +237,36 @@ renderScanlineRange bus RenderBuffers{..} fb y xStart xEnd =
                 evy = min 16
                     (fromIntegral (bldyRaw .&. 0x1F) :: Int)
 
-            -- Compose visible candidates across [xStart, xEnd) with zero per-pixel heap tuple allocations.
+            let !enBg0 = testBit dispcnt 8
+                !enBg1 = testBit dispcnt 9
+                !enBg2 = testBit dispcnt 10
+                !enBg3 = testBit dispcnt 11
+                !enObj = testBit dispcnt 12
+
+            -- Compose visible candidates across [xStart, xEnd) skipping disabled layers.
             let goComp !x
                   | x >= xEnd = pure ()
                   | otherwise = do
-                    oC <- MV.unsafeRead objColor x
-                    oP <- MV.unsafeRead objPrio x
-                    oS <- MV.unsafeRead objSemi x
                     m  <- MV.unsafeRead winMask x
+                    oP <- if enObj && testBit m 4 then MV.unsafeRead objPrio x else pure 4
+                    oC <- if oP < 4 then MV.unsafeRead objColor x else pure 0
+                    oS <- if oP < 4 then MV.unsafeRead objSemi x else pure 0
 
-                    p0 <- MV.unsafeRead bgPresent x
-                    p1 <- MV.unsafeRead bgPresent (240 + x)
-                    p2 <- MV.unsafeRead bgPresent (480 + x)
-                    p3 <- MV.unsafeRead bgPresent (720 + x)
+                    p0  <- if enBg0 && testBit m 0 then MV.unsafeRead bgPresent x else pure 0
+                    pr0 <- if p0 /= 0 then MV.unsafeRead bgPrio x else pure 4
+                    c0  <- if pr0 < 4 then MV.unsafeRead bgColor x else pure 0
 
-                    pr0 <- if p0 /= 0 && testBit m 0 then MV.unsafeRead bgPrio x else pure 4
-                    pr1 <- if p1 /= 0 && testBit m 1 then MV.unsafeRead bgPrio (240 + x) else pure 4
-                    pr2 <- if p2 /= 0 && testBit m 2 then MV.unsafeRead bgPrio (480 + x) else pure 4
-                    pr3 <- if p3 /= 0 && testBit m 3 then MV.unsafeRead bgPrio (720 + x) else pure 4
+                    p1  <- if enBg1 && testBit m 1 then MV.unsafeRead bgPresent (240 + x) else pure 0
+                    pr1 <- if p1 /= 0 then MV.unsafeRead bgPrio (240 + x) else pure 4
+                    c1  <- if pr1 < 4 then MV.unsafeRead bgColor (240 + x) else pure 0
 
-                    c0 <- if pr0 < 4 then MV.unsafeRead bgColor x else pure 0
-                    c1 <- if pr1 < 4 then MV.unsafeRead bgColor (240 + x) else pure 0
-                    c2 <- if pr2 < 4 then MV.unsafeRead bgColor (480 + x) else pure 0
-                    c3 <- if pr3 < 4 then MV.unsafeRead bgColor (720 + x) else pure 0
+                    p2  <- if enBg2 && testBit m 2 then MV.unsafeRead bgPresent (480 + x) else pure 0
+                    pr2 <- if p2 /= 0 then MV.unsafeRead bgPrio (480 + x) else pure 4
+                    c2  <- if pr2 < 4 then MV.unsafeRead bgColor (480 + x) else pure 0
+
+                    p3  <- if enBg3 && testBit m 3 then MV.unsafeRead bgPresent (720 + x) else pure 0
+                    pr3 <- if p3 /= 0 then MV.unsafeRead bgPrio (720 + x) else pure 4
+                    c3  <- if pr3 < 4 then MV.unsafeRead bgColor (720 + x) else pure 0
 
                     let !objVis = testBit dispcnt 12 && oP < 4 && testBit m 4
                         !tp0 = if objVis then oP else 4

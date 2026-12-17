@@ -176,6 +176,7 @@ runEmulatorApp initialRomPath = do
 
     showGridRef    <- newIORef True
     showPerfRef    <- newIORef True
+    subTimesRef    <- newIORef (0 :: Word64, 0 :: Word64)
     forceUploadRef <- newIORef True
     sessionRef     <- newIORef Nothing
     menuOpenRef   <- newIORef True
@@ -274,7 +275,8 @@ runEmulatorApp initialRomPath = do
             case mSessNow of
                 Just EmuSession{..} -> do
                     when (not menuOpen) $ do
-                        dirtyFrame <- stepEmulatorFrame sessCpu sessBus sessSavPath rbufs fb prevFb prevFb2 outFb showGridRef events
+                        (dirtyFrame, tCpuPpu, tBlend) <- stepEmulatorFrame sessCpu sessBus sessSavPath rbufs fb prevFb prevFb2 outFb showGridRef events
+                        writeIORef subTimesRef (tCpuPpu, tBlend)
                         forceUp    <- readIORef forceUploadRef
                         when (dirtyFrame || forceUp) $ do
                             writeIORef forceUploadRef False
@@ -392,15 +394,15 @@ runEmulatorApp initialRomPath = do
                         else waitUntilDeadline perfFreq nextDeadline
                 _ -> waitUntilDeadline perfFreq nextDeadline
 
-            tAfterWork <- RawTimer.getPerformanceCounter
             showPerf <- readIORef showPerfRef
             when (showPerf && frame `mod` 30 == 0) $ do
                 qDbg <- if audioDev > 0 then RawAudio.getQueuedAudioSize audioDev else pure 0
-                rInfo <- SDL.getRendererInfo renderer
+                (dtC, dtB) <- readIORef subTimesRef
                 let !emuMs = (fromIntegral (tBeforePresent - t0) * 1000.0 :: Double) / fromIntegral perfFreq
-                    !gpuMs = (fromIntegral (tAfterWork - tBeforePresent) * 1000.0 :: Double) / fromIntegral perfFreq
+                    !cMs   = (fromIntegral dtC * 1000.0 :: Double) / fromIntegral perfFreq
+                    !bMs   = (fromIntegral dtB * 1000.0 :: Double) / fromIntegral perfFreq
                 SDL.windowTitle window SDL.$= T.pack
-                    ("MonadAdvance [" <> T.unpack (SDL.rendererInfoName rInfo) <> "] EMU: " <> take 4 (show emuMs) <> "ms | GPU: " <> take 4 (show gpuMs) <> "ms | Q: " <> show qDbg)
+                    ("EMU:" <> take 4 (show emuMs) <> " (CORE+PPU:" <> take 4 (show cMs) <> " BLEND:" <> take 4 (show bMs) <> ") Q:" <> show qDbg)
 
             now <- RawTimer.getPerformanceCounter
             let !stepTicks = (perfFreq * 4389) `div` 262144
@@ -445,8 +447,9 @@ maybeToList Nothing  = []
 stepEmulatorFrame
     :: CPU -> Bus -> FilePath -> RenderBuffers
     -> SMV.IOVector Word32 -> SMV.IOVector Word32 -> SMV.IOVector Word32
-    -> SMV.IOVector Word32 -> IORef Bool -> [SDL.Event] -> IO Bool
+    -> SMV.IOVector Word32 -> IORef Bool -> [SDL.Event] -> IO (Bool, Word64, Word64)
 stepEmulatorFrame cpu bus savPath rbufs fb prevFb prevFb2 outFb showGridRef events = do
+    tStep0 <- RawTimer.getPerformanceCounter
     let activeLoop !ln
             | ln >= 160 = pure ()
             | otherwise = do
@@ -475,6 +478,7 @@ stepEmulatorFrame cpu bus savPath rbufs fb prevFb prevFb2 outFb showGridRef even
             then writeIORef (saveDirty bus) 0 >> writeSaveFile bus savPath
             else writeIORef (saveDirty bus) (dirty - 1)
 
+    tBeforeBlend <- RawTimer.getPerformanceCounter
     let countChanged !i !acc
             | i >= 38400 = pure acc
             | otherwise = do
@@ -517,7 +521,9 @@ stepEmulatorFrame cpu bus savPath rbufs fb prevFb prevFb2 outFb showGridRef even
                         SMV.unsafeWrite prevFb idx cur
                         SMV.unsafeWrite outFb idx outPx
                         perceptualBlend (idx + 1) True
-    perceptualBlend 0 False
+    frameDirty <- perceptualBlend 0 False
+    tAfterBlend <- RawTimer.getPerformanceCounter
+    pure (frameDirty, tBeforeBlend - tStep0, tAfterBlend - tBeforeBlend)
   where
     runLine :: Bool -> Int -> IO ()
     runLine isDraw totalCycles = go totalCycles 0

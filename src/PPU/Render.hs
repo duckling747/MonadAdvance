@@ -186,7 +186,29 @@ renderScanlineRange bus RenderBuffers{..} fb y xStart xEnd =
                 !evb = min 16 (fromIntegral ((bldalpha `shiftR` 8) .&. 0x1F) :: Int)
                 !evy = min 16 (fromIntegral (bldyRaw .&. 0x1F) :: Int)
                 !enBg0 = testBit dispcnt 8; !enBg1 = testBit dispcnt 9; !enBg2 = testBit dispcnt 10; !enBg3 = testBit dispcnt 11; !enObj = testBit dispcnt 12
-            let goComp !x !prevBgr !prevArgb
+            let !hasWin = testBit dispcnt 13 || testBit dispcnt 14 || testBit dispcnt 15
+                goCompOpaqueNoWin !x !prevBgr !prevArgb
+                  | x >= xEnd = pure ()
+                  | otherwise = do
+                    !pk0 <- if enBg0 then MV.unsafeRead bgPacked x else pure emptyBgPacked
+                    !pk1 <- if enBg1 then MV.unsafeRead bgPacked (240 + x) else pure emptyBgPacked
+                    !pk2 <- if enBg2 then MV.unsafeRead bgPacked (480 + x) else pure emptyBgPacked
+                    !pk3 <- if enBg3 then MV.unsafeRead bgPacked (720 + x) else pure emptyBgPacked
+                    let !pr0 = fromIntegral (pk0 `shiftR` 18) :: Word8; !c0 = fromIntegral (pk0 .&. 0x7FFF) :: Word16
+                        !pr1 = fromIntegral (pk1 `shiftR` 18) :: Word8; !c1 = fromIntegral (pk1 .&. 0x7FFF) :: Word16
+                        !pr2 = fromIntegral (pk2 `shiftR` 18) :: Word8; !c2 = fromIntegral (pk2 .&. 0x7FFF) :: Word16
+                        !pr3 = fromIntegral (pk3 `shiftR` 18) :: Word8; !c3 = fromIntegral (pk3 .&. 0x7FFF) :: Word16
+                        !win0 = pr0 < 4
+                        !tp1 = if win0 then pr0 else 4; !topC1 = if win0 then c0 else backdrop
+                        !win1 = pr1 < tp1
+                        !tp2 = if win1 then pr1 else tp1; !topC2 = if win1 then c1 else topC1
+                        !win2 = pr2 < tp2
+                        !tp3 = if win2 then pr2 else tp2; !topC3 = if win2 then c2 else topC2
+                        !blended = if pr3 < tp3 then c3 else topC3
+                        !argb = if blended == prevBgr then prevArgb else bgr555ToArgb blended
+                    SMV.unsafeWrite fb (rowBase + x) argb
+                    goCompOpaqueNoWin (x + 1) blended argb
+                goCompFull !x !prevBgr !prevArgb
                   | x >= xEnd = pure ()
                   | otherwise = do
                     m  <- MV.unsafeRead winMask x
@@ -229,8 +251,10 @@ renderScanlineRange bus RenderBuffers{..} fb y xStart xEnd =
                             | otherwise = topC
                     let !argb = if blended == prevBgr then prevArgb else bgr555ToArgb blended
                     SMV.unsafeWrite fb (rowBase + x) argb
-                    goComp (x + 1) blended argb
-            goComp xStart 0xFFFF 0
+                    goCompFull (x + 1) blended argb
+            if not hasWin && not enObj && bldMode == 0
+                then goCompOpaqueNoWin xStart 0xFFFF 0
+                else goCompFull xStart 0xFFFF 0
             greenswap <- readIo16 bus 0x02
             when (testBit greenswap 0) $ do
                 let pairStart = (xStart + 1) .&. complement 1; pairEnd = xEnd .&. complement 1

@@ -22,7 +22,7 @@ module Memory.Bus
     , slotLatchA, slotLatchB, slotDma1Src, slotDma2Src, slotAudioBufLen
     , readSlotInt, writeSlotInt, readSlotI32, writeSlotI32, readSlotW32, writeSlotW32
     , readScalarInt, writeScalarInt, readScalarW64, writeScalarW64
-    , rdRom16, rdRom32, rdByteArr16, rdByteArr32
+    , rdRom16, rdRom32, rdByteArr16, rdByteArr32, wrByteArr16, wrByteArr32
     ) where
 
 import Cartridge (Cartridge(..), SaveType(..), SensorType(..))

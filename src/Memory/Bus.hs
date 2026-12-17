@@ -1343,18 +1343,19 @@ stepAudioMixer bus@Bus{..} cycles = do
                     width7  = testBit s4CntH 3
 
                     evalSquare8x !p !freq !duty !vol =
-                        let !dp = freq / (sampleRate * 8.0)
-                            step !ph !acc 0 = (# ph, acc * 0.125 #)
-                            step !ph !acc k =
-                                let !ph1 = ph + dp
-                                    !phw = if ph1 >= 1.0 then ph1 - 1.0 else ph1
-                                    !v   = if phw < duty then 1.0 else -1.0
-                                in step phw (acc + v) (k - 1)
+                        let !dt = freq / sampleRate
+                            !p1 = p + dt
+                            !pw = if p1 >= 1.0 then p1 - 1.0 else p1
+                            polyBlep !t
+                                | t < dt = let !x = t / dt in x + x - x * x - 1.0
+                                | t > 1.0 - dt = let !x = (t - 1.0) / dt in x * x + x + x + 1.0
+                                | otherwise = 0.0
                         in if vol > 0 && freq > 0 && freq < 21000.0
-                            then let !(# pw, avg #) = step p 0 (8 :: Int)
-                                 in (# pw, avg * (vol / 15.0) #)
-                            else let !p1 = p + freq / sampleRate
-                                 in (# if p1 >= 1.0 then p1 - 1.0 else p1, 0 #)
+                            then let !raw = if pw < duty then 1.0 else -1.0
+                                     !t2  = let !u = pw - duty in if u < 0.0 then u + 1.0 else u
+                                     !blep = polyBlep pw - polyBlep t2
+                                 in (# pw, (raw + blep) * (vol / 15.0) #)
+                            else (# pw, 0 #)
 
                     psgGain = case sndCntH .&. 0x3 of
                         0 -> 0.25

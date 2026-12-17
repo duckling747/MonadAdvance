@@ -242,7 +242,7 @@ renderScanlineRange bus RenderBuffers{..} fb y xStart xEnd =
                 !enObj = testBit dispcnt 12
 
             -- Compose visible candidates across [xStart, xEnd) skipping disabled layers.
-            let goComp !x
+            let goComp !x !prevBgr !prevArgb
                   | x >= xEnd = pure ()
                   | otherwise = do
                     m  <- MV.unsafeRead winMask x
@@ -340,9 +340,10 @@ renderScanlineRange bus RenderBuffers{..} fb y xStart xEnd =
                                 applyFade (bldMode == 2) evy topC
                             | otherwise = topC
 
-                    SMV.unsafeWrite fb (rowBase + x) (bgr555ToArgb blended)
-                    goComp (x + 1)
-            goComp xStart
+                    let !argb = if blended == prevBgr then prevArgb else bgr555ToArgb blended
+                    SMV.unsafeWrite fb (rowBase + x) argb
+                    goComp (x + 1) blended argb
+            goComp xStart 0xFFFF 0
 
             greenswap <- readIo16 bus 0x02
             when (testBit greenswap 0) $ do
@@ -526,7 +527,35 @@ renderRegularBgLine bus bgColor bgPrio bgPresent winMask y bg = do
                                 byte <- MV.unsafeRead (vram bus) addr
                                 let nibble = if testBit px 0 then byte `shiftR` 4 else byte .&. 0xF
                                 pure (if nibble == 0 then 0 else palBank * 16 + fromIntegral nibble)
-                        if not useMosH && not hFlip && not is8bpp && inTileX == 0 && x <= 232
+                        if not useMosH && not hFlip && is8bpp && inTileX == 0 && x <= 232
+                            then do
+                                let !rowAddr = (charBase + tileNum * 64 + py * 8) .&. 0xFFF8
+                                wLo <- rdByteArr32 (vram bus) rowAddr
+                                wHi <- rdByteArr32 (vram bus) (rowAddr + 4)
+                                let emit8Bpp !k !w
+                                        | k == 4 = pure ()
+                                        | otherwise = do
+                                            let !cIdx = fromIntegral (w .&. 0xFF) :: Int
+                                            when (cIdx /= 0) $ do
+                                                mk <- MV.unsafeRead winMask (x + k)
+                                                when (testBit mk bg) $ do
+                                                    bgr <- (.&. 0x7FFF) <$> readPal16 bus cIdx
+                                                    pushBgPixel bgColor bgPrio bgPresent (x + k) bgr prio bg
+                                            emit8Bpp (k + 1) (w `shiftR` 8)
+                                    emit8BppHi !k !w
+                                        | k == 8 = pure ()
+                                        | otherwise = do
+                                            let !cIdx = fromIntegral (w .&. 0xFF) :: Int
+                                            when (cIdx /= 0) $ do
+                                                mk <- MV.unsafeRead winMask (x + k)
+                                                when (testBit mk bg) $ do
+                                                    bgr <- (.&. 0x7FFF) <$> readPal16 bus cIdx
+                                                    pushBgPixel bgColor bgPrio bgPresent (x + k) bgr prio bg
+                                            emit8BppHi (k + 1) (w `shiftR` 8)
+                                emit8Bpp 0 wLo
+                                emit8BppHi 4 wHi
+                                goReg (x + 8) tileX entry
+                            else if not useMosH && not hFlip && not is8bpp && inTileX == 0 && x <= 232
                             then do
                                 let !rowAddr = (charBase + tileNum * 32 + py * 4) .&. 0xFFFC
                                     !palBase = palBank * 16

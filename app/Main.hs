@@ -206,8 +206,9 @@ runEmulatorApp initialRomPath = do
         Just p  -> loadRomIntoSession p
         Nothing -> pure ()
 
-    fb         <- SMV.replicate (240 * 160) (0xFF000000 :: Word32)
-    blendInFb  <- SMV.replicate (240 * 160) (0xFF000000 :: Word32)
+    fb0        <- SMV.replicate (240 * 160) (0xFF000000 :: Word32)
+    fb1        <- SMV.replicate (240 * 160) (0xFF000000 :: Word32)
+    useFb1Ref  <- newIORef False
     prevFb     <- SMV.replicate (240 * 160) (0xFF000000 :: Word32)
     prevFb2    <- SMV.replicate (240 * 160) (0xFF000000 :: Word32)
     outFb      <- SMV.replicate (240 * 160) (0xFF000000 :: Word32)
@@ -218,7 +219,7 @@ runEmulatorApp initialRomPath = do
     prevDirtyRef  <- newIORef True
 
     void $ forkOn 1 $ forever $ do
-        () <- takeMVar blendStartVar
+        blendInFb <- takeMVar blendStartVar
         tB0 <- RawTimer.getPerformanceCounter
         let countChanged !i !acc
                 | i >= 38400 = pure acc
@@ -344,7 +345,9 @@ runEmulatorApp initialRomPath = do
             case mSessNow of
                 Just EmuSession{..} -> do
                     when (not menuOpen) $ do
-                        tCpuPpu <- stepEmulatorFrameSync sessCpu sessBus sessSavPath rbufs fb showGridRef events
+                        useFb1 <- readIORef useFb1Ref
+                        let !curFb = if useFb1 then fb1 else fb0
+                        tCpuPpu <- stepEmulatorFrameSync sessCpu sessBus sessSavPath rbufs curFb showGridRef events
                         (dirtyFrame, tBlend) <- takeMVar blendDoneVar
                         writeIORef subTimesRef (tCpuPpu, tBlend)
                         forceUp <- readIORef forceUploadRef
@@ -367,10 +370,8 @@ runEmulatorApp initialRomPath = do
                                                     copyRows (y + 1)
                                         in copyRows 0
                             SDL.unlockTexture texture
-                        SMV.unsafeWith fb $ \srcFb ->
-                            SMV.unsafeWith blendInFb $ \dstFb ->
-                                copyBytes dstFb srcFb (240 * 160 * 4)
-                        putMVar blendStartVar ()
+                        writeIORef useFb1Ref (not useFb1)
+                        putMVar blendStartVar curFb
                     SDL.copy renderer texture Nothing Nothing
                     showGrid <- readIORef showGridRef
                     when showGrid $

@@ -443,6 +443,22 @@ read8 Bus{..} addr = case addr `shiftR` 24 of
                     let playBank  = if testBit s3L 6 then 1 else 0
                         writeBank = 1 - playBank
                     MV.read waveRam (writeBank * 16 + fromIntegral (off - 0x90))
+                else if off == 0x84
+                    then do
+                        base84 <- MV.read ioRegs 0x84
+                        if not (testBit base84 7)
+                            then pure 0
+                            else do
+                                e1 <- readIORef psgEnv1
+                                e2 <- readIORef psgEnv2
+                                l3 <- readIORef psgLen3
+                                s3 <- MV.read ioRegs 0x70
+                                e4 <- readIORef psgEnv4
+                                let !b0 = if e1 > 0 then 0x01 else 0
+                                    !b1 = if e2 > 0 then 0x02 else 0
+                                    !b2 = if testBit s3 7 && l3 > 0 then 0x04 else 0
+                                    !b3 = if e4 > 0 then 0x08 else 0
+                                pure ((base84 .&. 0x80) .|. b0 .|. b1 .|. b2 .|. b3)
                 else if off < 0x400
                     then MV.read ioRegs (fromIntegral off)
                     else pure 0
@@ -509,7 +525,7 @@ read16 bus@Bus{..} addr =
         0x02 -> rdByteArr16 ewram (fromIntegral (aligned .&. 0x3FFFF))
         0x03 -> rdByteArr16 iwram (fromIntegral (aligned .&. 0x7FFF))
         0x04 -> let off = aligned .&. 0xFFFFFF
-                in if off < 0x400 && (off < 0x90 || off > 0x9F)
+                in if off < 0x400 && off /= 0x84 && (off < 0x90 || off > 0x9F)
                     then rdByteArr16 ioRegs (fromIntegral off)
                     else do
                         b0 <- fromIntegral <$> read8 bus aligned

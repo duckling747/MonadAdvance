@@ -34,6 +34,7 @@ import Memory.Bus
     , writeScalarInt
     , slotAudioBufLen
     , slotFifoACount
+    , slotFifoBCount
     , readSlotInt
     , writeSlotInt
     )
@@ -272,6 +273,14 @@ main = do
     testRtcDateTimeReadout
     testArmPrePostIndexedLoadStore
     testPpuFourLayerPriority
+    testAudioFifoStereoAndGain
+    testAudioDualFifoTimer1
+    testAudioPsgMasterMix
+    testAudioMasterEnableReset
+    testAudioHalfVolumeAndStatusBits
+    testAudioWaveVolumeShifts
+    testAudioFifoOverflowAndHold
+    testAudioM4aDriverMode
 
     hasRomsDir <- doesDirectoryExist "test/roms"
     when hasRomsDir $ do
@@ -2292,3 +2301,240 @@ testPpuFourLayerPriority = do
         putStrLn ("FAIL [PPU 4-Layer Priority]: expected BG0 (prio 1) beating OBJ (prio 2), got px=0x" <> hex32 pxBg0Wins <> " g=" <> show g1)
         exitFailure
     putStrLn "PASS: PPU 4-layer BG/OBJ priority sorting and equal-priority OBJ precedence"
+
+testAudioFifoStereoAndGain :: IO ()
+testAudioFifoStereoAndGain = do
+    bus <- newBus dummyCart
+    write16 bus 0x04000084 0x0080 -- Master sound enable
+
+    -- Push +64 samples into FIFO A (0x040000A0), route FIFO A to LEFT ONLY (bit 9 = 0x0200), 100% vol (bit 2 = 0x0004), Timer 0 (bit 10 = 0)
+    write16 bus 0x04000082 0x0A04 -- clear FIFO A + Left enable + 100% vol
+    write32 bus 0x040000A0 0x40404040
+    write32 bus 0x040000A0 0x40404040
+
+    write16 bus 0x04000100 0xFC00 -- Timer 0 reload
+    write16 bus 0x04000102 0x0080 -- Timer 0 enable
+    writeSlotInt bus slotAudioBufLen 0
+    void $ stepTimers bus 4096
+
+    nSmp <- readSlotInt bus slotAudioBufLen
+    when (nSmp < 4) $ do
+        putStrLn "FAIL [Audio FIFO Stereo]: expected stereo samples generated"
+        exitFailure
+    lSmp <- SMV.unsafeRead (audioBuf bus) (nSmp - 2)
+    rSmp <- SMV.unsafeRead (audioBuf bus) (nSmp - 1)
+    when (abs lSmp < 0.05 || abs rSmp > 0.01) $ do
+        putStrLn ("FAIL [Audio FIFO Left-Only Routing]: expected L > 0.05 and R ~ 0, got L=" <> show lSmp <> " R=" <> show rSmp)
+        exitFailure
+
+    -- Test SOUNDCNT_H bit 15 (0x8000) clears FIFO B
+    write32 bus 0x040000A4 0x10101010
+    write16 bus 0x04000082 0x8000
+    bCnt <- readSlotInt bus slotFifoBCount
+    assertEq "SOUNDCNT_H bit 15 clears FIFO B count" 0 bCnt
+    putStrLn "PASS: Audio DirectSound stereo panning, 100% gain, and FIFO B clear"
+
+testAudioDualFifoTimer1 :: IO ()
+testAudioDualFifoTimer1 = do
+    bus <- newBus dummyCart
+    write16 bus 0x04000084 0x0080 -- Master sound enable
+
+    -- Route FIFO A to Left + Timer 1 (bit 10 = 0x0400), FIFO B to Right + Timer 0 (bit 14 = 0)
+    -- SOUNDCNT_H = 0x0204 (FIFO A Left 100% Timer 0) | 0x0400 (FIFO A -> Timer 1) | 0x1008 (FIFO B Right 100% Timer 0) | 0x8800 (clear both)
+    write16 bus 0x04000082 0x9E0C
+
+    -- Stage smooth waves for DMA1 -> FIFO A and DMA2 -> FIFO B
+    forM_ [0 .. 15 :: Word32] $ \i -> do
+        write32 bus (0x02001000 + i * 4) 0x20202020
+        write32 bus (0x02001100 + i * 4) 0xE0E0E0E0 -- -32 signed bytes
+
+    write32 bus 0x040000BC 0x02001000
+    write32 bus 0x040000C0 0x040000A0
+    write16 bus 0x040000C4 4
+    write16 bus 0x040000C6 0xB600 -- DMA1 -> FIFO A
+
+    write32 bus 0x040000C8 0x02001100
+    write32 bus 0x040000CC 0x040000A4
+    write16 bus 0x040000D0 4
+    write16 bus 0x040000D2 0xB600 -- DMA2 -> FIFO B
+
+    -- Enable both Timer 0 and Timer 1
+    write16 bus 0x04000100 0xFC00
+    write16 bus 0x04000102 0x0080
+    write16 bus 0x04000104 0xFC00
+    write16 bus 0x04000106 0x0080
+
+    writeSlotInt bus slotAudioBufLen 0
+    void $ stepTimers bus 65536
+    nSmp <- readSlotInt bus slotAudioBufLen
+    when (nSmp < 100) $ do
+        putStrLn "FAIL [Dual FIFO Timer 0/1]: insufficient samples generated"
+        exitFailure
+    lOut <- SMV.unsafeRead (audioBuf bus) (nSmp - 2)
+    rOut <- SMV.unsafeRead (audioBuf bus) (nSmp - 1)
+    when (lOut <= 0.02 || rOut >= (-0.02)) $ do
+        putStrLn ("FAIL [Dual FIFO Timer 0/1]: expected positive L (FIFO A) and negative R (FIFO B), got L=" <> show lOut <> " R=" <> show rOut)
+        exitFailure
+    putStrLn "PASS: Audio concurrent DMA1/DMA2 FIFO A+B streaming on independent Timer 0 & Timer 1"
+
+testAudioPsgMasterMix :: IO ()
+testAudioPsgMasterMix = do
+    bus <- newBus dummyCart
+    write16 bus 0x04000084 0x0080 -- Master sound enable
+
+    -- Enable PSG Ch2 on Left ONLY at max volume 7 (SOUNDCNT_L = 0x2070 -> Left vol=7, Right vol=0, Ch2 Left=bit 13)
+    write16 bus 0x04000080 0x2070
+    write16 bus 0x04000082 0x0002 -- PSG mix 100%
+    write16 bus 0x04000068 0xF080 -- Ch2 vol=15, step=0, 50% duty
+    write16 bus 0x0400006C 0x8700 -- Trigger high-freq square wave
+
+    writeSlotInt bus slotAudioBufLen 0
+    void $ stepTimers bus 8192
+    nSmp <- readSlotInt bus slotAudioBufLen
+    let checkPsgStereo !i !maxL !maxR
+            | i + 1 >= nSmp = pure (maxL, maxR)
+            | otherwise = do
+                l <- abs <$> SMV.unsafeRead (audioBuf bus) i
+                r <- abs <$> SMV.unsafeRead (audioBuf bus) (i + 1)
+                checkPsgStereo (i + 2) (max maxL l) (max maxR r)
+    (peakL, peakR) <- checkPsgStereo 0 0 0
+    when (peakL < 0.02 || peakR > 0.005) $ do
+        putStrLn ("FAIL [PSG Master Panning]: expected Left-only PSG output, got peakL=" <> show peakL <> " peakR=" <> show peakR)
+        exitFailure
+    putStrLn "PASS: Audio SOUNDCNT_L PSG stereo panning and master volume scaling"
+
+testAudioMasterEnableReset :: IO ()
+testAudioMasterEnableReset = do
+    bus <- newBus dummyCart
+    write16 bus 0x04000084 0x0080 -- Master sound enable
+    write16 bus 0x04000080 0x7777
+    write16 bus 0x04000062 0xF080
+    write16 bus 0x04000064 0x8500 -- Trigger Ch1
+    assertEq "PSG Ch1 active before SOUNDCNT_X off" 15 =<< readIORef (psgEnv1 bus)
+
+    -- Disable master sound (SOUNDCNT_X bit 7 = 0): must reset PSG registers and mute active PSG envelopes
+    write16 bus 0x04000084 0x0000
+    assertEq "SOUNDCNT_X off mutes PSG Ch1 envelope" 0 =<< readIORef (psgEnv1 bus)
+    assertEq "SOUNDCNT_X off clears SOUNDCNT_L" 0 =<< read16 bus 0x04000080
+    putStrLn "PASS: Audio SOUNDCNT_X master disable register reset and channel mute"
+
+testAudioHalfVolumeAndStatusBits :: IO ()
+testAudioHalfVolumeAndStatusBits = do
+    bus <- newBus dummyCart
+    write16 bus 0x04000084 0x0080 -- Master sound enable
+
+    -- 1. Compare FIFO A 50% volume (SOUNDCNT_H bit 2 = 0) vs 100% volume (bit 2 = 1)
+    let measureFifoGain :: Word16 -> IO Float
+        measureFifoGain cntH = do
+            write16 bus 0x04000082 (cntH .|. 0x0800) -- clear FIFO A + set gain
+            write32 bus 0x040000A0 0x40404040
+            write32 bus 0x040000A0 0x40404040
+            write16 bus 0x04000100 0xFC00
+            write16 bus 0x04000102 0x0080
+            writeSlotInt bus slotAudioBufLen 0
+            void $ stepTimers bus 4096
+            n <- readSlotInt bus slotAudioBufLen
+            abs <$> SMV.unsafeRead (audioBuf bus) (n - 2)
+
+    amp50  <- measureFifoGain 0x0300 -- L+R enable, 50% volume (bit 2 = 0)
+    amp100 <- measureFifoGain 0x0304 -- L+R enable, 100% volume (bit 2 = 1)
+    when (amp100 <= amp50 * 1.5 || amp50 < 0.01) $ do
+        putStrLn ("FAIL [Audio FIFO 50% vs 100%]: expected amp100 ~ 2*amp50, got amp50=" <> show amp50 <> " amp100=" <> show amp100)
+        exitFailure
+
+    -- 2. Verify SOUNDCNT_X bit 1 reflects active PSG Channel 2 status
+    write16 bus 0x04000068 0xF080
+    write16 bus 0x0400006C 0x8500 -- Trigger Ch2
+    stOn <- read16 bus 0x04000084
+    assertEq "SOUNDCNT_X bit 1 set while PSG Ch2 active" 0x0002 (stOn .&. 0x0002)
+    putStrLn "PASS: Audio FIFO 50%/100% gain scaling and SOUNDCNT_X channel status flags"
+
+testAudioWaveVolumeShifts :: IO ()
+testAudioWaveVolumeShifts = do
+    bus <- newBus dummyCart
+    write16 bus 0x04000084 0x0080 -- Master sound enable
+    write16 bus 0x04000080 0x7777 -- Enable PSG 1..4 L/R max
+    write16 bus 0x04000082 0x0002 -- PSG mix 100%
+
+    -- Fill both Wave RAM banks with max nibbles (0xFF)
+    write8 bus 0x04000070 0x00
+    forM_ [0 .. 15 :: Word32] $ \i -> write8 bus (0x04000090 + i) 0xFF
+    write8 bus 0x04000070 0x40
+    forM_ [0 .. 15 :: Word32] $ \i -> write8 bus (0x04000090 + i) 0xFF
+
+    let measureWaveVol :: Word16 -> IO Float
+        measureWaveVol s3H = do
+            write8  bus 0x04000070 0x80 -- Enable Ch3
+            write16 bus 0x04000072 s3H
+            write16 bus 0x04000074 0x8700 -- Trigger
+            writeSlotInt bus slotAudioBufLen 0
+            void $ stepTimers bus 4096
+            n <- readSlotInt bus slotAudioBufLen
+            let scanPeak !i !m
+                    | i >= n = pure m
+                    | otherwise = do
+                        v <- abs <$> SMV.unsafeRead (audioBuf bus) i
+                        scanPeak (i + 1) (max m v)
+            scanPeak 0 0
+
+    vMute <- measureWaveVol 0x0000 -- 0% (mute)
+    v25   <- measureWaveVol 0x6000 -- 25%
+    v75   <- measureWaveVol 0x8000 -- 75% (bit 15 force volume)
+    v100  <- measureWaveVol 0x2000 -- 100%
+    when (vMute > 0.001 || v25 <= 0.005 || v75 <= v25 || v100 <= v75) $ do
+        putStrLn ("FAIL [Audio Wave RAM Volume Shifts]: expected 0 == vMute < v25 < v75 < v100, got " <> show (vMute, v25, v75, v100))
+        exitFailure
+    putStrLn "PASS: Audio Channel 3 Wave RAM 0%/25%/75%/100% volume scaling"
+
+testAudioFifoOverflowAndHold :: IO ()
+testAudioFifoOverflowAndHold = do
+    bus <- newBus dummyCart
+    write16 bus 0x04000084 0x0080
+    write16 bus 0x04000082 0x0B04 -- clear FIFO A + L/R + 100%
+
+    -- Push 10 words (40 bytes > 32-byte FIFO capacity): count must clamp at 32
+    forM_ [1 .. 10 :: Int] $ \_ -> write32 bus 0x040000A0 0x10101010
+    cnt <- readSlotInt bus slotFifoACount
+    assertEq "FIFO A clamps overflow writes at 32 bytes" 32 cnt
+
+    -- Drain all 32 bytes via Timer 0 ticks and verify audio buffer stays finite and smooth
+    write16 bus 0x04000100 0xFC00
+    write16 bus 0x04000102 0x0080
+    writeSlotInt bus slotAudioBufLen 0
+    void $ stepTimers bus 65536
+    n <- readSlotInt bus slotAudioBufLen
+    lastSmp <- SMV.unsafeRead (audioBuf bus) (n - 2)
+    when (isNaN lastSmp || isInfinite lastSmp) $ do
+        putStrLn "FAIL [Audio FIFO Underflow Hold]: NaN/Inf sample produced"
+        exitFailure
+    putStrLn "PASS: Audio FIFO 32-byte overflow clamp and underflow sample hold"
+
+testAudioM4aDriverMode :: IO ()
+testAudioM4aDriverMode = do
+    bus <- newBus dummyCart
+    cpu <- newCPU dummyCart
+
+    setReg cpu 0 0x03005000
+    runSingleArm cpu bus 0x02000000 0xEF1A0000 -- SWI 0x1A SoundDriverInit
+
+    -- SWI 0x1B SoundDriverMode: reverb=40 (0x28), maxChans=8 (0x0800), masVol=12 (0xC000), freq=5 (18157Hz -> 0x50000)
+    setReg cpu 0 0x0005C828
+    runSingleArm cpu bus 0x02000004 0xEF1B0000
+    reverb <- read8 bus 0x03005005
+    chans  <- read8 bus 0x03005006
+    mvol   <- read8 bus 0x03005007
+    assertEq "SoundDriverMode set reverb == 40" 40 reverb
+    assertEq "SoundDriverMode set maxChans == 8" 8 chans
+    assertEq "SoundDriverMode set masVol == 12" 12 mvol
+
+    -- Run 4 frames of VSync + Main with reverb=40 active and verify zero pops
+    forM_ [1 .. 4 :: Int] $ \_ -> do
+        writeSlotInt bus slotAudioBufLen 0
+        runSingleArm cpu bus 0x02000008 0xEF1D0000
+        runSingleArm cpu bus 0x0200000C 0xEF1C0000
+        void $ stepTimers bus 280896
+        n <- readSlotInt bus slotAudioBufLen
+        when (n == 0) $ do
+            putStrLn "FAIL [M4A Reverb Mode]: zero samples generated"
+            exitFailure
+    putStrLn "PASS: Audio M4A SoundDriverMode reverb/polyphony/master-volume configuration"

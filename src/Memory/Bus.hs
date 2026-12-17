@@ -939,13 +939,13 @@ stepTimers bus@Bus{..} totalCycles = sliceLoop totalCycles False
 
     cyclesToOverflow :: Int -> IO Word32
     cyclesToOverflow t = do
-        let base = 0x04000100 + fromIntegral (t * 4)
-        ctrl <- read16 bus (base + 2)
+        let off = 0x100 + t * 4
+        ctrl <- rdByteArr16 ioRegs (off + 2)
 
         if not (testBit ctrl 7) || testBit ctrl 2
             then pure maxBound
             else do
-                cur <- fromIntegral <$> read16 bus base :: IO Word64
+                cur <- fromIntegral <$> rdByteArr16 ioRegs off :: IO Word64
                 sub <- fromIntegral <$> MV.unsafeRead timersSub t :: IO Word64
 
                 let period = case ctrl .&. 0x3 of
@@ -979,8 +979,9 @@ stepTimersSlice bus@Bus{..} cycles = go 0 0 False
   where
     go 4 _ anyIrq = pure anyIrq
     go t prevOverflows anyIrq = do
-        let base = 0x04000100 + fromIntegral (t * 4)
-        ctrl <- read16 bus (base + 2)
+        let off  = 0x100 + t * 4
+            base = 0x04000100 + fromIntegral (t * 4)
+        ctrl <- rdByteArr16 ioRegs (off + 2)
 
         if not (testBit ctrl 7)
             then go (t + 1) 0 anyIrq
@@ -1003,7 +1004,7 @@ stepTimersSlice bus@Bus{..} cycles = go 0 0 False
                 if ticks == 0
                     then go (t + 1) 0 anyIrq
                     else do
-                        cur    <- fromIntegral <$> read16 bus base :: IO Word32
+                        cur    <- fromIntegral <$> rdByteArr16 ioRegs off :: IO Word32
                         reload <- fromIntegral <$> MV.unsafeRead timersReload t :: IO Word32
 
                         let nextVal = cur + ticks

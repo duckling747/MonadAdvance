@@ -4,8 +4,9 @@ module Main (main) where
 
 import Cartridge (Cartridge(..), SensorType(..), loadCartridge)
 import CPU.Core (CPU, newCPU, stepCPU)
+import Control.Concurrent (forkOn, newEmptyMVar, newMVar, putMVar, takeMVar)
 import Control.Exception (SomeException, catch)
-import Control.Monad (when, void)
+import Control.Monad (forever, when, void)
 import Data.Bits ((.&.), (.|.), clearBit, complement, setBit, shiftL, shiftR, testBit)
 import Data.ByteString.Unsafe (unsafePackCStringLen, unsafeUseAsCString)
 import IconData (iconRgba64)
@@ -206,10 +207,65 @@ runEmulatorApp initialRomPath = do
         Nothing -> pure ()
 
     fb         <- SMV.replicate (240 * 160) (0xFF000000 :: Word32)
+    blendInFb  <- SMV.replicate (240 * 160) (0xFF000000 :: Word32)
     prevFb     <- SMV.replicate (240 * 160) (0xFF000000 :: Word32)
     prevFb2    <- SMV.replicate (240 * 160) (0xFF000000 :: Word32)
     outFb      <- SMV.replicate (240 * 160) (0xFF000000 :: Word32)
     rbufs      <- newRenderBuffers
+
+    blendStartVar <- newEmptyMVar
+    blendDoneVar  <- newMVar (True, 0 :: Word64)
+    prevDirtyRef  <- newIORef True
+
+    void $ forkOn 1 $ forever $ do
+        () <- takeMVar blendStartVar
+        tB0 <- RawTimer.getPerformanceCounter
+        let countChanged !i !acc
+                | i >= 38400 = pure acc
+                | otherwise = do
+                    c <- SMV.unsafeRead blendInFb i
+                    p <- SMV.unsafeRead prevFb i
+                    countChanged (i + 16) (if c /= p then acc + 1 else acc)
+        changedSamples <- countChanged 0 (0 :: Int)
+        let !isPanning = changedSamples > 360
+            perceptualBlend !idx !anyDiff
+                | idx == 38400 = pure anyDiff
+                | otherwise = do
+                    cur   <- SMV.unsafeRead blendInFb idx
+                    prev1 <- SMV.unsafeRead prevFb idx
+                    prev2 <- SMV.unsafeRead prevFb2 idx
+                    if cur == prev1 && prev1 == prev2
+                        then do
+                            SMV.unsafeWrite outFb idx cur
+                            perceptualBlend (idx + 1) anyDiff
+                        else do
+                            let !cR  = fromIntegral ((cur   `shiftR` 16) .&. 0xFF) :: Int
+                                !cG  = fromIntegral ((cur   `shiftR` 8)  .&. 0xFF) :: Int
+                                !cB  = fromIntegral (cur   .&. 0xFF) :: Int
+                                !p1R = fromIntegral ((prev1 `shiftR` 16) .&. 0xFF) :: Int
+                                !p1G = fromIntegral ((prev1 `shiftR` 8)  .&. 0xFF) :: Int
+                                !p1B = fromIntegral (prev1 .&. 0xFF) :: Int
+                                !p2R = fromIntegral ((prev2 `shiftR` 16) .&. 0xFF) :: Int
+                                !p2G = fromIntegral ((prev2 `shiftR` 8)  .&. 0xFF) :: Int
+                                !p2B = fromIntegral (prev2 .&. 0xFF) :: Int
+                                !diff = abs (cR - p1R) + abs (cG - p1G) + abs (cB - p1B)
+                                !(# w0, w1, w2 #)
+                                    | isPanning  = (# 14, 2, 0 #)
+                                    | diff > 180 = (# 8, 8, 0 #)
+                                    | otherwise  = (# 6, 7, 3 #)
+                                !oR = UV.unsafeIndex sqrtLut (((cR * cR * w0 + p1R * p1R * w1 + p2R * p2R * w2) + 8) `shiftR` 4)
+                                !oG = UV.unsafeIndex sqrtLut (((cG * cG * w0 + p1G * p1G * w1 + p2G * p2G * w2) + 8) `shiftR` 4)
+                                !oB = UV.unsafeIndex sqrtLut (((cB * cB * w0 + p1B * p1B * w1 + p2B * p2B * w2) + 8) `shiftR` 4)
+                                !outPx = 0xFF000000 .|. (oR `shiftL` 16) .|. (oG `shiftL` 8) .|. oB
+                            SMV.unsafeWrite prevFb2 idx prev1
+                            SMV.unsafeWrite prevFb idx cur
+                            SMV.unsafeWrite outFb idx outPx
+                            perceptualBlend (idx + 1) True
+        frameDirty <- perceptualBlend 0 False
+        wasDirty   <- readIORef prevDirtyRef
+        writeIORef prevDirtyRef frameDirty
+        tB1 <- RawTimer.getPerformanceCounter
+        putMVar blendDoneVar (frameDirty || wasDirty, tB1 - tB0)
 
     let extractDroppedFile :: SDL.Event -> IO (Maybe FilePath)
         extractDroppedFile ev = case SDL.eventPayload ev of
@@ -275,9 +331,10 @@ runEmulatorApp initialRomPath = do
             case mSessNow of
                 Just EmuSession{..} -> do
                     when (not menuOpen) $ do
-                        (dirtyFrame, tCpuPpu, tBlend) <- stepEmulatorFrame sessCpu sessBus sessSavPath rbufs fb prevFb prevFb2 outFb showGridRef events
+                        tCpuPpu <- stepEmulatorFrame sessCpu sessBus sessSavPath rbufs fb showGridRef events
+                        (dirtyFrame, tBlend) <- takeMVar blendDoneVar
                         writeIORef subTimesRef (tCpuPpu, tBlend)
-                        forceUp    <- readIORef forceUploadRef
+                        forceUp <- readIORef forceUploadRef
                         when (dirtyFrame || forceUp) $ do
                             writeIORef forceUploadRef False
                             (texPtr, pitch) <- SDL.lockTexture texture Nothing
@@ -297,6 +354,10 @@ runEmulatorApp initialRomPath = do
                                                     copyRows (y + 1)
                                         in copyRows 0
                             SDL.unlockTexture texture
+                        SMV.unsafeWith fb $ \srcFb ->
+                            SMV.unsafeWith blendInFb $ \dstFb ->
+                                copyBytes dstFb srcFb (240 * 160 * 4)
+                        putMVar blendStartVar ()
                     SDL.copy renderer texture Nothing Nothing
                     showGrid <- readIORef showGridRef
                     when showGrid $
@@ -446,9 +507,8 @@ maybeToList Nothing  = []
 
 stepEmulatorFrame
     :: CPU -> Bus -> FilePath -> RenderBuffers
-    -> SMV.IOVector Word32 -> SMV.IOVector Word32 -> SMV.IOVector Word32
-    -> SMV.IOVector Word32 -> IORef Bool -> [SDL.Event] -> IO (Bool, Word64, Word64)
-stepEmulatorFrame cpu bus savPath rbufs fb prevFb prevFb2 outFb showGridRef events = do
+    -> SMV.IOVector Word32 -> IORef Bool -> [SDL.Event] -> IO Word64
+stepEmulatorFrame cpu bus savPath rbufs fb showGridRef events = do
     tStep0 <- RawTimer.getPerformanceCounter
     let activeLoop !ln
             | ln >= 160 = pure ()
@@ -478,52 +538,8 @@ stepEmulatorFrame cpu bus savPath rbufs fb prevFb prevFb2 outFb showGridRef even
             then writeIORef (saveDirty bus) 0 >> writeSaveFile bus savPath
             else writeIORef (saveDirty bus) (dirty - 1)
 
-    tBeforeBlend <- RawTimer.getPerformanceCounter
-    let countChanged !i !acc
-            | i >= 38400 = pure acc
-            | otherwise = do
-                c <- SMV.unsafeRead fb i
-                p <- SMV.unsafeRead prevFb i
-                countChanged (i + 16) (if c /= p then acc + 1 else acc)
-    changedSamples <- countChanged 0 (0 :: Int)
-    let !isPanning = changedSamples > 360
-
-    let perceptualBlend !idx !anyDiff
-            | idx == 38400 = pure anyDiff
-            | otherwise = do
-                cur   <- SMV.unsafeRead fb idx
-                prev1 <- SMV.unsafeRead prevFb idx
-                prev2 <- SMV.unsafeRead prevFb2 idx
-                if cur == prev1 && prev1 == prev2
-                    then do
-                        SMV.unsafeWrite outFb idx cur
-                        perceptualBlend (idx + 1) anyDiff
-                    else do
-                        let !cR  = fromIntegral ((cur   `shiftR` 16) .&. 0xFF) :: Int
-                            !cG  = fromIntegral ((cur   `shiftR` 8)  .&. 0xFF) :: Int
-                            !cB  = fromIntegral (cur   .&. 0xFF) :: Int
-                            !p1R = fromIntegral ((prev1 `shiftR` 16) .&. 0xFF) :: Int
-                            !p1G = fromIntegral ((prev1 `shiftR` 8)  .&. 0xFF) :: Int
-                            !p1B = fromIntegral (prev1 .&. 0xFF) :: Int
-                            !p2R = fromIntegral ((prev2 `shiftR` 16) .&. 0xFF) :: Int
-                            !p2G = fromIntegral ((prev2 `shiftR` 8)  .&. 0xFF) :: Int
-                            !p2B = fromIntegral (prev2 .&. 0xFF) :: Int
-                            !diff = abs (cR - p1R) + abs (cG - p1G) + abs (cB - p1B)
-                            !(# w0, w1, w2 #)
-                                | isPanning  = (# 14, 2, 0 #)
-                                | diff > 180 = (# 8, 8, 0 #)
-                                | otherwise  = (# 6, 7, 3 #)
-                            !oR = UV.unsafeIndex sqrtLut (((cR * cR * w0 + p1R * p1R * w1 + p2R * p2R * w2) + 8) `shiftR` 4)
-                            !oG = UV.unsafeIndex sqrtLut (((cG * cG * w0 + p1G * p1G * w1 + p2G * p2G * w2) + 8) `shiftR` 4)
-                            !oB = UV.unsafeIndex sqrtLut (((cB * cB * w0 + p1B * p1B * w1 + p2B * p2B * w2) + 8) `shiftR` 4)
-                            !outPx = 0xFF000000 .|. (oR `shiftL` 16) .|. (oG `shiftL` 8) .|. oB
-                        SMV.unsafeWrite prevFb2 idx prev1
-                        SMV.unsafeWrite prevFb idx cur
-                        SMV.unsafeWrite outFb idx outPx
-                        perceptualBlend (idx + 1) True
-    frameDirty <- perceptualBlend 0 False
-    tAfterBlend <- RawTimer.getPerformanceCounter
-    pure (frameDirty, tBeforeBlend - tStep0, tAfterBlend - tBeforeBlend)
+    tEndStep <- RawTimer.getPerformanceCounter
+    pure (tEndStep - tStep0)
   where
     runLine :: Bool -> Int -> IO ()
     runLine isDraw totalCycles = go totalCycles 0

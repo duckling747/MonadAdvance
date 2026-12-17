@@ -315,16 +315,15 @@ stepCPU cpu bus = do
                         nW   <- MV.unsafeRead (waitStates bus) rIdx
                         sW   <- MV.unsafeRead (waitStates bus) (rIdx + 8)
                         pfEn <- MV.unsafeRead (waitStates bus) 16
-                        let !(# fw, pfNext #) =
-                                if isSeq && pfEn == 1 && pfSlots > 0
-                                    then if isThumb
-                                        then (# 0, pfSlots - 1 #)
-                                        else if pfSlots >= 2
-                                            then (# 0, pfSlots - 2 #)
-                                            else (# sW, 0 #)
-                                    else if isSeq
-                                        then (# if isThumb then sW else sW * 2, 0 #)
-                                        else (# nW + (if isThumb then 0 else sW), 0 #)
+                        let !fw
+                                | isSeq && pfEn == 1 && pfSlots > 0 =
+                                    if isThumb || pfSlots >= 2 then 0 else sW
+                                | isSeq = if isThumb then sW else sW * 2
+                                | otherwise = nW + (if isThumb then 0 else sW)
+                            !pfNext
+                                | isSeq && pfEn == 1 && pfSlots > 0 =
+                                    if isThumb then pfSlots - 1 else max 0 (pfSlots - 2)
+                                | otherwise = 0
                         writeScalarInt (busScalars bus) 18 pfNext
                         writeScalarInt (busScalars bus) 19 sW
                         pure fw

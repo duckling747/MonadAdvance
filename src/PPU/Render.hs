@@ -303,40 +303,39 @@ renderScanlineRange bus RenderBuffers{..} fb y xStart xEnd =
                         !topC = if win3 then c3 else topC3
                         !topSemi = not win3 && topSemi3
 
-                        !objSec = topBit /= 4 && objVis && (oP > tp || (oP == tp && -1 > tt))
-                        !sp0 = if objSec then oP else 4
-                        !st0 = if objSec then (-1 :: Int) else 6
-                        !secBit0 = if objSec then (4 :: Int) else 5
-                        !secC0 = if objSec then oC else backdrop
+                        !needSecond = topBit /= 5 && ((topBit == 4 && topSemi) || (testBit m 5 && bldMode == 1 && testBit bldcnt topBit))
+                        !blended
+                            | needSecond =
+                                let !objSec = topBit /= 4 && objVis && (oP > tp || (oP == tp && -1 > tt))
+                                    !sp0 = if objSec then oP else 4
+                                    !st0 = if objSec then (-1 :: Int) else 6
+                                    !secBit0 = if objSec then (4 :: Int) else 5
+                                    !secC0 = if objSec then oC else backdrop
 
-                        !swin0 = pr0 < 4 && (pr0 > tp || (pr0 == tp && 0 > tt)) && (pr0 < sp0 || (pr0 == sp0 && 0 < st0))
-                        !sp1 = if swin0 then pr0 else sp0
-                        !st1 = if swin0 then 0 else st0
-                        !secBit1 = if swin0 then 0 else secBit0
-                        !secC1 = if swin0 then c0 else secC0
+                                    !swin0 = pr0 < 4 && (pr0 > tp || (pr0 == tp && 0 > tt)) && (pr0 < sp0 || (pr0 == sp0 && 0 < st0))
+                                    !sp1 = if swin0 then pr0 else sp0
+                                    !st1 = if swin0 then 0 else st0
+                                    !secBit1 = if swin0 then 0 else secBit0
+                                    !secC1 = if swin0 then c0 else secC0
 
-                        !swin1 = pr1 < 4 && (pr1 > tp || (pr1 == tp && 1 > tt)) && (pr1 < sp1 || (pr1 == sp1 && 1 < st1))
-                        !sp2 = if swin1 then pr1 else sp1
-                        !st2 = if swin1 then 1 else st1
-                        !secBit2 = if swin1 then 1 else secBit1
-                        !secC2 = if swin1 then c1 else secC1
+                                    !swin1 = pr1 < 4 && (pr1 > tp || (pr1 == tp && 1 > tt)) && (pr1 < sp1 || (pr1 == sp1 && 1 < st1))
+                                    !sp2 = if swin1 then pr1 else sp1
+                                    !st2 = if swin1 then 1 else st1
+                                    !secBit2 = if swin1 then 1 else secBit1
+                                    !secC2 = if swin1 then c1 else secC1
 
-                        !swin2 = pr2 < 4 && (pr2 > tp || (pr2 == tp && 2 > tt)) && (pr2 < sp2 || (pr2 == sp2 && 2 < st2))
-                        !sp3 = if swin2 then pr2 else sp2
-                        !st3 = if swin2 then 2 else st2
-                        !secBit3 = if swin2 then 2 else secBit2
-                        !secC3 = if swin2 then c2 else secC2
+                                    !swin2 = pr2 < 4 && (pr2 > tp || (pr2 == tp && 2 > tt)) && (pr2 < sp2 || (pr2 == sp2 && 2 < st2))
+                                    !sp3 = if swin2 then pr2 else sp2
+                                    !st3 = if swin2 then 2 else st2
+                                    !secBit3 = if swin2 then 2 else secBit2
+                                    !secC3 = if swin2 then c2 else secC2
 
-                        !swin3 = pr3 < 4 && (pr3 > tp || (pr3 == tp && 3 > tt)) && (pr3 < sp3 || (pr3 == sp3 && 3 < st3))
-                        !secBit = if swin3 then 3 else secBit3
-                        !secC = if swin3 then c3 else secC3
-
-                    let hasSecond = topBit /= 5 && secBit <= 5 && testBit bldcnt (8 + secBit)
-                        forceSemi = topBit == 4 && topSemi && hasSecond
-                        doAlpha = hasSecond
-                                  && (forceSemi || (testBit m 5 && bldMode == 1 && testBit bldcnt topBit))
-                        blended
-                            | doAlpha = applyAlpha eva evb topC secC
+                                    !swin3 = pr3 < 4 && (pr3 > tp || (pr3 == tp && 3 > tt)) && (pr3 < sp3 || (pr3 == sp3 && 3 < st3))
+                                    !secBit = if swin3 then 3 else secBit3
+                                    !secC = if swin3 then c3 else secC3
+                                in if secBit <= 5 && testBit bldcnt (8 + secBit)
+                                    then applyAlpha eva evb topC secC
+                                    else topC
 
                             | testBit m 5 && (bldMode == 2 || bldMode == 3)
                               && evy > 0 && testBit bldcnt topBit =

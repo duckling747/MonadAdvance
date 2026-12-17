@@ -37,6 +37,7 @@ decodeCondition code =
         14 -> CondAL
         _  -> CondNV
 
+{-# INLINE decodeArm #-}
 decodeArm :: Word32 -> Instruction
 decodeArm word
     -- MRS: move CPSR/SPSR to a general-purpose register.

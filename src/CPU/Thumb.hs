@@ -15,6 +15,7 @@ import Data.Bits
 import Data.Int (Int32)
 import Data.Word (Word16)
 
+{-# INLINE decodeThumb #-}
 decodeThumb :: Word16 -> Instruction
 decodeThumb hw
     -- ADD/SUB register or 3-bit immediate.

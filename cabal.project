@@ -67,12 +67,15 @@ if os(osx)
 if os(windows)
   package *
     ghc-options:
-      -fregs-graph
+      -fllvm
+      -optlo-O3
+      -optlc-mattr=+avx2,+bmi2,+fma,+sse4.2
 
   program-options
     ghc-options:
-      -fasm
-      -fregs-graph
+      -fllvm
+      -optlo-O3
+      -optlc-mattr=+avx2,+bmi2,+fma,+sse4.2
       -optc-O2
       -mavx2
       -mbmi2

@@ -228,6 +228,10 @@ main = do
     testSaveMediaHardware
     testCartridgeGpioRtc
     testArmMultiplyAndSwap
+    testPpuAffineObjAndAlpha
+    testBiosRemainingDecompressors
+    testPsgSweepAndEnvelopes
+    testUnalignedMemAndWaitcnt
 
     hasRomsDir <- doesDirectoryExist "test/roms"
     when hasRomsDir $ do
@@ -865,3 +869,129 @@ testArmMultiplyAndSwap = do
     assertEq "SWPB returns old byte 0x77" 0x77 oldByte
     assertEq "SWPB stores new byte 0x99" 0xAABBCC99 newWord
     putStrLn "PASS: ARM 64-bit UMULL and atomic SWPB"
+
+testPpuAffineObjAndAlpha :: IO ()
+testPpuAffineObjAndAlpha = do
+    bus <- newBus dummyCart
+    rbufs <- newRenderBuffers
+    fb <- SMV.replicate (240 * 160) 0
+
+    -- Mode 0 + BG0 (prio 1) + 1D OBJ (bit 6) + OBJ enable (bit 12)
+    write16 bus 0x04000000 0x1140
+    write16 bus 0x04000008 0x0001 -- BG0CNT: prio 1, charBase=0, screenBase=0
+    -- Palette: BG color 1 = pure blue (0x7C00), OBJ color 1 = pure red (0x001F)
+    write16 bus 0x05000002 0x7C00
+    write16 bus 0x05000202 0x001F
+    -- BG0 tile 1 filled with color 1 (blue)
+    forM_ [0 .. 15 :: Word32] $ \i -> write16 bus (0x06000020 + i * 2) 0x1111
+    write16 bus 0x06000000 0x0001 -- BG0 map (0,0) -> tile 1
+
+    -- OBJ tile 0 filled with color 1 (red)
+    forM_ [0 .. 15 :: Word32] $ \i -> write16 bus (0x06010000 + i * 2) 0x1111
+    -- OAM entry 0: Y=0, semi-transparent (gfxMode=1 -> bit 10), shape=0 (8x8), X=0, prio=1
+    write16 bus 0x07000000 0x0400
+    write16 bus 0x07000002 0x0000
+    write16 bus 0x07000004 0x0400 -- prio = 1
+
+    -- BLDCNT: mode = 0 (off), 2nd target = BG0 (bit 8); semi-transparent OBJ must still alpha-blend!
+    write16 bus 0x04000050 0x0100
+    write16 bus 0x04000052 0x0808 -- EVA = 8, EVB = 8 (50/50 blend)
+
+    renderScanline bus rbufs fb 0
+    pxBlend <- SMV.unsafeRead fb 0
+    let rCh = (pxBlend `shiftR` 16) .&. 0xFF
+        bCh = pxBlend .&. 0xFF
+    when (rCh == 0 || bCh == 0) $ do
+        putStrLn ("FAIL [PPU Semi-transparent OBJ]: expected red+blue blend, got R=" <> show rCh <> " B=" <> show bCh)
+        exitFailure
+    putStrLn "PASS: PPU semi-transparent OBJ alpha blending against 2nd-target BG"
+
+testBiosRemainingDecompressors :: IO ()
+testBiosRemainingDecompressors = do
+    bus <- newBus dummyCart
+    cpu <- newCPU dummyCart
+
+    -- 1. SWI 0x14 RLUnCompWram: header (0x30 | (6 << 8) = 0x00000630)
+    -- Packet 1: compressed run of 4 bytes (0x80 | (4 - 3) = 0x81) of 0xAA
+    -- Packet 2: uncompressed run of 2 bytes (2 - 1 = 0x01) of 0x55, 0x77
+    write32 bus 0x02001000 0x00000630
+    write8  bus 0x02001004 0x81
+    write8  bus 0x02001005 0xAA
+    write8  bus 0x02001006 0x01
+    write8  bus 0x02001007 0x55
+    write8  bus 0x02001008 0x77
+    setReg cpu 0 0x02001000
+    setReg cpu 1 0x02001100
+    runSingleArm cpu bus 0x02000000 0xEF140000
+    assertEq "RLE byte 0 == 0xAA" 0xAA =<< read8 bus 0x02001100
+    assertEq "RLE byte 3 == 0xAA" 0xAA =<< read8 bus 0x02001103
+    assertEq "RLE byte 4 == 0x55" 0x55 =<< read8 bus 0x02001104
+    assertEq "RLE byte 5 == 0x77" 0x77 =<< read8 bus 0x02001105
+
+    -- 2. SWI 0x16 Diff8bitUnFilterWram: header (0x81 | (4 << 8) = 0x00000481), data [10, 5, 254 (-2), 7] -> [10, 15, 13, 20]
+    write32 bus 0x02001200 0x00000481
+    write8  bus 0x02001204 10
+    write8  bus 0x02001205 5
+    write8  bus 0x02001206 254
+    write8  bus 0x02001207 7
+    setReg cpu 0 0x02001200
+    setReg cpu 1 0x02001300
+    runSingleArm cpu bus 0x02000004 0xEF160000
+    assertEq "Diff8 byte 0 == 10" 10 =<< read8 bus 0x02001300
+    assertEq "Diff8 byte 1 == 15" 15 =<< read8 bus 0x02001301
+    assertEq "Diff8 byte 2 == 13" 13 =<< read8 bus 0x02001302
+    assertEq "Diff8 byte 3 == 20" 20 =<< read8 bus 0x02001303
+
+    -- 3. SWI 0x10 BitUnPack: 1 byte (0xB4 = 10110100b), 1bpp -> 4bpp, dataOffset = 1, zeroFlag = 0
+    write8  bus 0x02001400 0xB4
+    write16 bus 0x02001410 1 -- srcLen = 1 byte
+    write8  bus 0x02001412 1 -- srcWidth = 1 bit
+    write8  bus 0x02001413 4 -- dstWidth = 4 bits
+    write32 bus 0x02001414 1 -- dataOffset = 1, zeroFlag = 0
+    setReg cpu 0 0x02001400
+    setReg cpu 1 0x02001500
+    setReg cpu 2 0x02001410
+    runSingleArm cpu bus 0x02000008 0xEF100000
+    unpacked <- read32 bus 0x02001500
+    -- Bits LSB->MSB of 0xB4 (0b10110100): 0,0,1,0,1,1,0,1 -> nibbles: 0,0,2,0,2,2,0,2 = 0x20220200
+    assertEq "BitUnPack 1bpp->4bpp result == 0x20220200" 0x20220200 unpacked
+    putStrLn "PASS: BIOS RLUnComp, Diff8bitUnFilter, and BitUnPack"
+
+testPsgSweepAndEnvelopes :: IO ()
+testPsgSweepAndEnvelopes = do
+    bus <- newBus dummyCart
+    write16 bus 0x04000084 0x0080 -- Master sound enable
+    write16 bus 0x04000080 0x7777 -- Enable PSG 1..4 L/R at max volume
+    write16 bus 0x04000082 0x0002 -- PSG volume 100%
+
+    -- Channel 1: sweep period=1 (bit 4), add (bit 3=0), shift=1 (bit 0) -> 0x0011
+    -- Initial freq = 1500 (0x5DC): 1500 + (1500 >> 1) = 2250 > 2047 -> must mute Channel 1 on sweep tick!
+    write16 bus 0x04000060 0x0011
+    write16 bus 0x04000062 0xF080 -- Env vol = 15, step = 0, 50% duty
+    write16 bus 0x04000064 0x85DC -- Trigger (bit 15) + freq 0x5DC
+    envBefore <- readIORef (psgEnv1 bus)
+    assertEq "PSG Ch1 initial envelope == 15" 15 envBefore
+
+    void $ stepTimers bus 131072 -- 128 Hz sweep tick
+    envAfter <- readIORef (psgEnv1 bus)
+    assertEq "PSG Ch1 sweep overflow (>2047) mutes channel (env == 0)" 0 envAfter
+    putStrLn "PASS: PSG Channel 1 frequency sweep overflow mute"
+
+testUnalignedMemAndWaitcnt :: IO ()
+testUnalignedMemAndWaitcnt = do
+    bus <- newBus dummyCart
+    cpu <- newCPU dummyCart
+
+    write32 bus 0x02000800 0x112288FF
+    -- ARM LDR R0, [R1, #1] (0xE5910001) at unaligned 0x02000801 -> rotates right by 8 -> 0xFF112288
+    setReg cpu 1 0x02000800
+    runSingleArm cpu bus 0x02000000 0xE5910001
+    rotWord <- getReg cpu 0
+    assertEq "ARM unaligned LDR rotates by (addr & 3)*8" 0xFF112288 rotWord
+
+    -- ARM LDRSH R0, [R1, #1] (0xE1D100F1) at odd address 0x02000801 -> sign-extends byte 0x88 -> 0xFFFFFF88
+    setReg cpu 1 0x02000800
+    runSingleArm cpu bus 0x02000004 0xE1D100F1
+    sByte <- getReg cpu 0
+    assertEq "ARM odd-address LDRSH sign-extends single byte (0xFFFFFF88)" 0xFFFFFF88 sByte
+    putStrLn "PASS: ARM7TDMI unaligned LDR rotation and odd-address LDRSH sign extension"

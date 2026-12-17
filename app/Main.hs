@@ -175,6 +175,7 @@ runEmulatorApp initialRomPath = do
     free gridPtr
 
     showGridRef    <- newIORef True
+    showPerfRef    <- newIORef True
     forceUploadRef <- newIORef True
     sessionRef     <- newIORef Nothing
     menuOpenRef   <- newIORef True
@@ -230,8 +231,25 @@ runEmulatorApp initialRomPath = do
             _ -> False
 
         frameLoop :: Int -> Word64 -> Word64 -> IO ()
-        frameLoop _frame perfFreq nextDeadline = do
+        frameLoop frame perfFreq nextDeadline = do
+            t0 <- RawTimer.getPerformanceCounter
             events <- SDL.pollEvents
+            let toggledPerf = any (\ev -> case SDL.eventPayload ev of
+                    SDL.KeyboardEvent ke ->
+                        SDL.keyboardEventKeyMotion ke == SDL.Pressed
+                        && not (SDL.keyboardEventRepeat ke)
+                        && SDL.keysymScancode (SDL.keyboardEventKeysym ke) == SDL.ScancodeP
+                    _ -> False) events
+            when toggledPerf $ do
+                cur <- readIORef showPerfRef
+                let !next = not cur
+                writeIORef showPerfRef next
+                when (not next) $ do
+                    ms <- readIORef sessionRef
+                    let baseTitle = case ms of
+                            Just s  -> "MonadAdvance - " <> T.pack (gameTitle (sessCart s))
+                            Nothing -> "MonadAdvance"
+                    SDL.windowTitle window SDL.$= baseTitle
             let quit = any (isQuitEvent . SDL.eventPayload) events
 
             dropped <- concatMap maybeToList <$> mapM extractDroppedFile events
@@ -373,6 +391,14 @@ runEmulatorApp initialRomPath = do
                         else waitUntilDeadline perfFreq nextDeadline
                 _ -> waitUntilDeadline perfFreq nextDeadline
 
+            tAfterWork <- RawTimer.getPerformanceCounter
+            showPerf <- readIORef showPerfRef
+            when (showPerf && frame `mod` 30 == 0) $ do
+                qDbg <- if audioDev > 0 then RawAudio.getQueuedAudioSize audioDev else pure 0
+                let !workMs = (fromIntegral (tAfterWork - t0) * 1000.0 :: Double) / fromIntegral perfFreq
+                SDL.windowTitle window SDL.$= T.pack
+                    ("MonadAdvance | WORK: " <> take 5 (show workMs) <> "ms | Q: " <> show qDbg <> " (G=Grid, P=Stats)")
+
             now <- RawTimer.getPerformanceCounter
             let !stepTicks = (perfFreq * 4389) `div` 262144
                 !nextTarget =
@@ -380,7 +406,7 @@ runEmulatorApp initialRomPath = do
                         then now + stepTicks
                         else nextDeadline + stepTicks
 
-            if quit then pure () else frameLoop (_frame + 1) perfFreq nextTarget
+            if quit then pure () else frameLoop (frame + 1) perfFreq nextTarget
 
         waitUntilDeadline freq target = do
             now <- RawTimer.getPerformanceCounter

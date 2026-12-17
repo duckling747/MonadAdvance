@@ -268,6 +268,10 @@ main = do
     testPpuVFlipAndObjMosaic
     testEeprom8KB14BitMode
     testDmaAddressingModesAndWaitcnt
+    testEepromMultiBlock
+    testRtcDateTimeReadout
+    testArmPrePostIndexedLoadStore
+    testPpuFourLayerPriority
 
     hasRomsDir <- doesDirectoryExist "test/roms"
     when hasRomsDir $ do
@@ -2166,3 +2170,125 @@ testDmaAddressingModesAndWaitcnt = do
     assertEq "WAITCNT 0x4317 sets WS0 S-wait == 1" 1 sWs0
     assertEq "WAITCNT 0x4317 enables GamePak Prefetch (1)" 1 pfEn
     putStrLn "PASS: Decrementing DMA addressing and WAITCNT waitstate/prefetch configuration"
+
+testEepromMultiBlock :: IO ()
+testEepromMultiBlock = do
+    let eepCart = dummyCart { saveType = SaveEEPROM }
+    bus <- newBus eepCart
+
+    let writeBlock :: Word64 -> Word64 -> IO ()
+        writeBlock blk val = do
+            let aBits = [ fromIntegral ((blk `shiftR` (5 - i)) .&. 1) :: Word16 | i <- [0 .. 5] ]
+                dBits = [ fromIntegral ((val `shiftR` (63 - i)) .&. 1) :: Word16 | i <- [0 .. 63] ]
+            forM_ ([1, 0] ++ aBits ++ dBits ++ [0]) (write16 bus 0x0D000000)
+        readBlock :: Word64 -> IO Word64
+        readBlock blk = do
+            let aBits = [ fromIntegral ((blk `shiftR` (5 - i)) .&. 1) :: Word16 | i <- [0 .. 5] ]
+            forM_ ([1, 1] ++ aBits ++ [0]) (write16 bus 0x0D000000)
+            forM_ [1 .. 4 :: Int] $ \_ -> void (read16 bus 0x0D000000)
+            foldl (\acc _ -> do
+                a <- acc
+                w <- read16 bus 0x0D000000
+                pure ((a `shiftL` 1) .|. fromIntegral (w .&. 1))) (pure (0 :: Word64)) [1 .. 64 :: Int]
+
+    writeBlock 0 0x0123456789ABCDEF
+    writeBlock 5 0xFEDCBA9876543210
+    r0 <- readBlock 0
+    r5 <- readBlock 5
+    assertEq "EEPROM sequential multi-block 0 readback" 0x0123456789ABCDEF r0
+    assertEq "EEPROM sequential multi-block 5 readback" 0xFEDCBA9876543210 r5
+    putStrLn "PASS: EEPROM sequential multi-block write and readback"
+
+testRtcDateTimeReadout :: IO ()
+testRtcDateTimeReadout = do
+    bus <- newBus dummyCart
+    write16 bus 0x080000C8 1
+    write16 bus 0x080000C6 0x0007
+    write16 bus 0x080000C4 0x0000
+    write16 bus 0x080000C4 0x0004 -- CS high
+
+    -- Command 0x65 (cmdCode = 2 -> Date/Time 7-byte BCD read, MSB-first: 0,1,1,0,0,1,0,1)
+    forM_ ([0, 1, 1, 0, 0, 1, 0, 1] :: [Word16]) $ \b -> do
+        let sio = b `shiftL` 1
+        write16 bus 0x080000C4 (0x0004 .|. sio)
+        write16 bus 0x080000C4 (0x0005 .|. sio)
+
+    write16 bus 0x080000C6 0x0005 -- SIO input
+    let readByte = foldl (\acc i -> do
+            a <- acc
+            d <- read16 bus 0x080000C4
+            let bitVal = (d `shiftR` 1) .&. 1
+            write16 bus 0x080000C4 0x0004
+            write16 bus 0x080000C4 0x0005
+            pure (a .|. (fromIntegral bitVal `shiftL` i))) (pure (0 :: Word8)) [0 .. 7]
+    bytes <- mapM (\_ -> readByte) [1 .. 7 :: Int]
+    case bytes of
+        [bcdYr, bcdMo, bcdDy, _bcdDow, _bcdHr, bcdMn, bcdSc] -> do
+            let fromBcd b = ((b `shiftR` 4) * 10) + (b .&. 0xF)
+            when (fromBcd bcdMo < 1 || fromBcd bcdMo > 12 || fromBcd bcdDy < 1 || fromBcd bcdDy > 31 || fromBcd bcdMn > 59 || fromBcd bcdSc > 59 || bcdYr == 0) $ do
+                putStrLn ("FAIL [RTC BCD Date/Time]: invalid BCD bytes " <> show bytes)
+                exitFailure
+        _ -> exitFailure
+    putStrLn "PASS: Cartridge GPIO RTC 7-byte BCD date/time readout"
+
+testArmPrePostIndexedLoadStore :: IO ()
+testArmPrePostIndexedLoadStore = do
+    bus <- newBus dummyCart
+    cpu <- newCPU dummyCart
+
+    -- 1. Post-indexed STR R0, [R1], #8 (0xE4810008): stores R0 at [0x02001000], then updates R1 -> 0x02001008
+    setReg cpu 0 0xDEADC0DE
+    setReg cpu 1 0x02001000
+    runSingleArm cpu bus 0x02000000 0xE4810008
+    assertEq "Post-indexed STR wrote to original R1 (0x02001000)" 0xDEADC0DE =<< read32 bus 0x02001000
+    assertEq "Post-indexed STR updated R1 += 8 (0x02001008)" 0x02001008 =<< getReg cpu 1
+
+    -- 2. Pre-indexed LDR R2, [R1, #-8]! (0xE5312008): updates R1 -> 0x02001000 first, then loads [0x02001000]
+    runSingleArm cpu bus 0x02000004 0xE5312008
+    assertEq "Pre-indexed LDR decremented R1 -= 8 (0x02001000)" 0x02001000 =<< getReg cpu 1
+    assertEq "Pre-indexed LDR loaded from updated R1 (0xDEADC0DE)" 0xDEADC0DE =<< getReg cpu 2
+    putStrLn "PASS: ARM post-indexed STR and pre-indexed LDR writeback ordering"
+
+testPpuFourLayerPriority :: IO ()
+testPpuFourLayerPriority = do
+    bus <- newBus dummyCart
+    rbufs <- newRenderBuffers
+    fb <- SMV.replicate (240 * 160) 0
+
+    -- Mode 0 + BG0 + BG2 + 1D OBJ + OBJ enable (0x1500)
+    write16 bus 0x04000000 0x1500
+    write16 bus 0x04000008 0x0202 -- BG0CNT: prio 2, charBase=0, screenBase=2 (0x1000)
+    write16 bus 0x0400000C 0x0102 -- BG2CNT: prio 2, charBase=0, screenBase=1 (0x0800)
+
+    -- Pal 1 = red (BG2), Pal 2 = green (BG0), OBJ pal 1 = blue (OBJ)
+    write16 bus 0x05000002 0x001F
+    write16 bus 0x05000004 0x03E0
+    write16 bus 0x05000202 0x7C00
+
+    write16 bus 0x06000020 0x0001 -- Tile 1 pixel 0 = red
+    write16 bus 0x06000040 0x0002 -- Tile 2 pixel 0 = green
+    write16 bus 0x06000800 0x0001 -- BG2 (0,0) = Tile 1 (red)
+    write16 bus 0x06001000 0x0002 -- BG0 (0,0) = Tile 2 (green)
+
+    -- OBJ tile 1 (0x06010020) pixel 0 = blue, OAM entry 0 at (0,0) with tile=1, prio=2 (entries 1..127 use empty tile 0)
+    write16 bus 0x06010020 0x0001
+    write16 bus 0x07000000 0x0000
+    write16 bus 0x07000002 0x0000
+    write16 bus 0x07000004 0x0801 -- tile = 1, prio = 2
+
+    renderScanline bus rbufs fb 0
+    pxObjWins <- SMV.unsafeRead fb 0
+    let b0 = pxObjWins .&. 0xFF
+    when (b0 < 200) $ do
+        putStrLn ("FAIL [PPU 4-Layer Priority]: expected OBJ blue winning equal prio 2, got b=" <> show b0)
+        exitFailure
+
+    -- Now raise BG0 priority to 1 (BG0CNT = 0x0201): BG0 (prio 1) must beat OBJ (prio 2) and BG2 (prio 2)!
+    write16 bus 0x04000008 0x0201
+    renderScanline bus rbufs fb 0
+    pxBg0Wins <- SMV.unsafeRead fb 0
+    let g1 = (pxBg0Wins `shiftR` 8) .&. 0xFF
+    when (g1 < 200) $ do
+        putStrLn ("FAIL [PPU 4-Layer Priority]: expected BG0 (prio 1) beating OBJ (prio 2), got px=0x" <> hex32 pxBg0Wins <> " g=" <> show g1)
+        exitFailure
+    putStrLn "PASS: PPU 4-layer BG/OBJ priority sorting and equal-priority OBJ precedence"

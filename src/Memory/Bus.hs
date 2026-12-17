@@ -83,6 +83,8 @@ data Bus = Bus
     , xfeedIdx      :: IORef Int
     , hleLastWav    :: {-# UNPACK #-} !(IOVector Word32)
     , hleLastPtr    :: {-# UNPACK #-} !(IOVector Word32)
+    , hleMixL       :: {-# UNPACK #-} !(IOVector Int32)
+    , hleMixR       :: {-# UNPACK #-} !(IOVector Int32)
     , audioBuf      :: {-# UNPACK #-} !(SMV.IOVector Float)
     , audioCycleSub :: IORef Word32
     , audioRateNum  :: IORef Word32
@@ -270,6 +272,8 @@ newBus cart = do
     xfeedIdx      <- newIORef 0
     hleLastWav    <- MV.replicate 12 0
     hleLastPtr    <- MV.replicate 12 0
+    hleMixL       <- MV.replicate 0x640 0
+    hleMixR       <- MV.replicate 0x640 0
     audioBuf      <- SMV.replicate 8192 0
     audioCycleSub <- newIORef 0
     audioRateNum  <- newIORef 375
@@ -710,6 +714,9 @@ write8 bus@Bus{..} addr val = case addr `shiftR` 24 of
                 _ -> do
                     oldHigh <- MV.read ioRegs (fromIntegral off)
                     MV.write ioRegs (fromIntegral off) val
+                    curMask <- readScalarInt busScalars 46
+                    let !nextMask = if testBit val 7 then setBit curMask t else clearBit curMask t
+                    writeScalarInt busScalars 46 nextMask
                     if not (testBit oldHigh 7) && testBit val 7
                         then do
                             reload <- MV.unsafeRead timersReload t
@@ -969,11 +976,15 @@ stepTimers bus@Bus{..} totalCycles = sliceLoop totalCycles False
   where
     nextTimerOverflow :: IO Word32
     nextTimerOverflow = do
-        !d0 <- cyclesToOverflow 0
-        !d1 <- cyclesToOverflow 1
-        !d2 <- cyclesToOverflow 2
-        !d3 <- cyclesToOverflow 3
-        pure (min (min d0 d1) (min d2 d3))
+        tMask <- readScalarInt busScalars 46
+        if tMask == 0
+            then pure maxBound
+            else do
+                !d0 <- if testBit tMask 0 then cyclesToOverflow 0 else pure maxBound
+                !d1 <- if testBit tMask 1 then cyclesToOverflow 1 else pure maxBound
+                !d2 <- if testBit tMask 2 then cyclesToOverflow 2 else pure maxBound
+                !d3 <- if testBit tMask 3 then cyclesToOverflow 3 else pure maxBound
+                pure (min (min d0 d1) (min d2 d3))
 
     cyclesToOverflow :: Int -> IO Word32
     cyclesToOverflow t = do

@@ -828,7 +828,7 @@ executeAlu cpu bus pc thumb op rd lhs rhs setFlags = do
 
     pure True
 
-{-# NOINLINE executeLoadStore #-}
+{-# INLINE executeLoadStore #-}
 executeLoadStore
     :: CPU -> Bus -> Word32 -> Bool
     -> Bool -> Width -> Int -> Int -> Operand -> Bool -> Bool -> Bool
@@ -910,7 +910,7 @@ executeLoadStore cpu bus pc thumb load transferWidth baseReg dest
             then pure ()
             else setReg cpu 15 (pc + if thumb then 2 else 4)
 
-{-# NOINLINE executeBlockTransfer #-}
+{-# INLINE executeBlockTransfer #-}
 executeBlockTransfer
     :: CPU -> Bus -> Word32 -> Bool
     -> Bool -> Int -> Word16 -> AddressMode -> Bool -> Bool
@@ -1707,8 +1707,10 @@ hleSoundDriverMain bus = do
                 leftDst  = sa + 0x350 + 0x630 + bufOff
 
             when (samplesPerVb > 0 && samplesPerVb <= 0x630) $ do
-                mixL <- MV.replicate samplesPerVb (0 :: Int32)
-                mixR <- MV.replicate samplesPerVb (0 :: Int32)
+                let mixL = MV.slice 0 samplesPerVb (hleMixL bus)
+                    mixR = MV.slice 0 samplesPerVb (hleMixR bus)
+                MV.set mixL 0
+                MV.set mixR 0
 
                 when (revAmt > 0) $
                     forM_ [0 .. samplesPerVb - 1] $ \i -> do

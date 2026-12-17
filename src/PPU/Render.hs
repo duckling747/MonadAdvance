@@ -17,7 +17,7 @@ import Data.Vector.Storable.Mutable qualified as SMV
 import Data.Vector.Unboxed.Mutable (IOVector)
 import Data.Vector.Unboxed.Mutable qualified as MV
 import Data.Word (Word8, Word16, Word32)
-import Memory.Bus (Bus(..))
+import Memory.Bus (Bus(..), rdByteArr16)
 import Data.IORef (readIORef)
 import qualified Data.Vector.Unboxed as UV
 
@@ -88,12 +88,9 @@ readIo16 Bus{..} off = do
     hi <- fromIntegral <$> MV.unsafeRead ioRegs (off + 1)
     pure (lo .|. (hi `shiftL` 8))
 
+{-# INLINE readPal16 #-}
 readPal16 :: Bus -> Int -> IO Word16
-readPal16 Bus{..} idx = do
-    let off = (idx .&. 0x1FF) * 2
-    lo <- fromIntegral <$> MV.unsafeRead palette off
-    hi <- fromIntegral <$> MV.unsafeRead palette (off + 1)
-    pure (lo .|. (hi `shiftL` 8))
+readPal16 Bus{..} idx = rdByteArr16 palette ((idx .&. 0x1FF) * 2)
 
 readVram16 :: Bus -> Int -> IO Word16
 readVram16 Bus{..} off = do

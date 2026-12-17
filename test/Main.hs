@@ -59,7 +59,7 @@ runSingleArm cpu bus addr word = do
     MV.write (pipeState cpu) 2 0
     MV.write (pipeState cpu) 4 0xFFFFFFFF
     setReg cpu 15 addr
-    stepCPU cpu bus
+    void (stepCPU cpu bus)
 
 testBarrelShifter :: IO ()
 testBarrelShifter = do
@@ -170,10 +170,8 @@ runHeadlessRom path frames = do
                                         then void $ stepTimers bus (fromIntegral (acc + remaining))
                                         else do
                                             when isDraw $ writeScalarInt (busScalars bus) 13 (totalCycles - remaining)
-                                            stepCPU cpu bus
-                                            okInt <- readScalarInt (busScalars bus) 14
-                                            cycles <- readScalarInt (busScalars bus) 15
-                                            unless (okInt == 0) $ do
+                                            cycles <- stepCPU cpu bus
+                                            unless (cycles <= 0) $ do
                                                 let used = max 1 cycles
                                                     acc' = acc + used
                                                 if acc' >= 16
@@ -280,10 +278,8 @@ runFuzzArmRom path frames = do
                                         then void $ stepTimers bus (fromIntegral (acc + remaining))
                                         else do
                                             when isDraw $ writeScalarInt (busScalars bus) 13 (totalCycles - remaining)
-                                            stepCPU cpu bus
-                                            okInt <- readScalarInt (busScalars bus) 14
-                                            cycles <- readScalarInt (busScalars bus) 15
-                                            unless (okInt == 0) $ do
+                                            cycles <- stepCPU cpu bus
+                                            unless (cycles <= 0) $ do
                                                 let used = max 1 cycles
                                                     acc' = acc + used
                                                 if acc' >= 16
@@ -365,10 +361,8 @@ runNbaRom path frames = do
                                         then void $ stepTimers bus (fromIntegral (acc + remaining))
                                         else do
                                             when isDraw $ writeScalarInt (busScalars bus) 13 (totalCycles - remaining)
-                                            stepCPU cpu bus
-                                            okInt <- readScalarInt (busScalars bus) 14
-                                            cycles <- readScalarInt (busScalars bus) 15
-                                            unless (okInt == 0) $ do
+                                            cycles <- stepCPU cpu bus
+                                            unless (cycles <= 0) $ do
                                                 let used = max 1 cycles
                                                     acc' = acc + used
                                                 if acc' >= 16

@@ -301,10 +301,8 @@ runCycles cpu bus !isDraw !totalCycles = go totalCycles 0
                             pure ()
                         else do
                             when isDraw $ writeScalarInt (busScalars bus) 13 (totalCycles - remaining)
-                            stepCPU cpu bus
-                            okInt  <- readScalarInt (busScalars bus) 14
-                            cycles <- readScalarInt (busScalars bus) 15
-                            if okInt == 0
+                            cycles <- stepCPU cpu bus
+                            if cycles <= 0
                                 then when (acc > 0) $ do
                                     _ <- stepTimers bus (fromIntegral acc)
                                     pure ()
@@ -318,11 +316,11 @@ runCycles cpu bus !isDraw !totalCycles = go totalCycles 0
                                         else go (remaining - used) acc'
 
 {-# INLINE stepCPU #-}
-stepCPU :: CPU -> Bus -> IO ()
+stepCPU :: CPU -> Bus -> IO Int
 stepCPU cpu bus = do
     isHalted <- readScalarInt (busScalars bus) 27
     if isHalted /= 0
-        then writeScalarInt (busScalars bus) 14 1 >> writeScalarInt (busScalars bus) 15 1
+        then pure 1
         else do
             if16 <- rdByteArr16 (ioRegs bus) 0x202
             when (if16 /= 0) $ do
@@ -444,8 +442,8 @@ stepCPU cpu bus = do
                     if ok
                         then do
                             tot <- finishStepCycles bus ps region fetchWait (estimateInstructionCycles instruction + refillExtra)
-                            writeScalarInt (busScalars bus) 14 1 >> writeScalarInt (busScalars bus) 15 tot
-                        else writeScalarInt (busScalars bus) 14 0 >> writeScalarInt (busScalars bus) 15 0
+                            pure (max 1 tot)
+                        else pure 0
                 else do
                     writeScalarW64 (busScalars bus) 20 . fromIntegral $ pipeOp2
                     let condition =
@@ -470,12 +468,12 @@ stepCPU cpu bus = do
                             if ok
                                 then do
                                     tot <- finishStepCycles bus ps region fetchWait (estimateInstructionCycles instruction + refillExtra)
-                                    writeScalarInt (busScalars bus) 14 1 >> writeScalarInt (busScalars bus) 15 tot
-                                else writeScalarInt (busScalars bus) 14 0 >> writeScalarInt (busScalars bus) 15 0
+                                    pure (max 1 tot)
+                                else pure 0
                         else do
                             setReg cpu 15 (pc + 4)
                             tot <- finishStepCycles bus ps region fetchWait (1 + refillExtra)
-                            writeScalarInt (busScalars bus) 14 1 >> writeScalarInt (busScalars bus) 15 tot
+                            pure (max 1 tot)
 
 estimateInstructionCycles :: Instruction -> Int
 estimateInstructionCycles instruction =

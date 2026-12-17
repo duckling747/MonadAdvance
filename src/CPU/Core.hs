@@ -50,6 +50,8 @@ import Memory.Bus
     , write8
     , write16
     , write32
+    , ScalarSlot(..)
+    , slotPrefetchAfterFetch, slotSeqWait, slotCurPc, slotPrefetchEn
     , stepTimers
     , readScalarInt, writeScalarInt, readScalarW64, writeScalarW64
     , rdRom16, rdRom32, rdByteArr16
@@ -262,15 +264,16 @@ checkCondition flags cond =
 finishStepCycles :: Bus -> IOVector Word32 -> Int -> Int -> Int -> IO Int
 finishStepCycles bus ps region fetchWait !baseCyc = do
     when (region >= 0x08 && region <= 0x0D) $ do
-        pfEn <- MV.unsafeRead (waitStates bus) 16
-        if pfEn == 1
-            then do
-                pfAfterFetch <- readScalarInt (busScalars bus) 18
-                sWaitVal     <- readScalarInt (busScalars bus) 19
-                let !internal = max 0 (baseCyc - 1)
-                    !gained   = internal `shiftR` countTrailingZeros (max 1 sWaitVal)
-                MV.unsafeWrite ps 1 (fromIntegral (min 8 (pfAfterFetch + gained)))
-            else MV.unsafeWrite ps 1 0
+        let ScalarSlot pfSlot = slotPrefetchEn
+            ScalarSlot afSlot = slotPrefetchAfterFetch
+            ScalarSlot swSlot = slotSeqWait
+        pfEn <- readScalarInt (busScalars bus) pfSlot
+        when (pfEn == 1) $ do
+            pfAfterFetch <- readScalarInt (busScalars bus) afSlot
+            sWaitVal     <- readScalarInt (busScalars bus) swSlot
+            let !internal = max 0 (baseCyc - 1)
+                !gained   = internal `shiftR` countTrailingZeros (max 1 sWaitVal)
+            MV.unsafeWrite ps 1 (fromIntegral (min 8 (pfAfterFetch + gained)))
     pure (baseCyc + fetchWait)
 
 runCycles :: CPU -> Bus -> Bool -> Int -> IO ()
@@ -340,7 +343,13 @@ stepCPU cpu bus = do
                             writeIORef (lastBiosWord bus) 0xE25EF004
                             triggerIRQ cpu
             pc <- getReg cpu 15
-            writeScalarW64 (busScalars bus) 21 (fromIntegral pc)
+            let ScalarSlot pcSlot = slotCurPc
+            if pc < 0x4000
+                then writeScalarW64 (busScalars bus) pcSlot (fromIntegral pc)
+                else do
+                    lastPc <- readScalarW64 (busScalars bus) pcSlot
+                    when (lastPc < 0x4000) $
+                        writeScalarW64 (busScalars bus) pcSlot (fromIntegral pc)
             flags <- MV.unsafeRead (cpsr cpu) 0
             let isThumb = testBit flags 5
                 stepBytes = if isThumb then 2 else 4 :: Word32

@@ -23,7 +23,7 @@ import Foreign.Marshal.Alloc (mallocBytes, free)
 import Foreign.Marshal.Utils (copyBytes, with)
 import Foreign.Ptr (Ptr, castPtr, nullFunPtr, nullPtr, plusPtr)
 import Foreign.Storable (pokeElemOff)
-import Memory.Bus (Bus(..), loadSaveFile, newBus, raiseIrqFlag, writeSaveFile, writeScalarW64)
+import Memory.Bus (Bus(..), slotAudioBufLen, readSlotInt, writeSlotInt, loadSaveFile, newBus, raiseIrqFlag, writeSaveFile, writeScalarW64)
 import PPU.PPU (beginScanline, enterHBlank)
 import PPU.Render (RenderBuffers, newRenderBuffers)
 import SDL qualified
@@ -433,8 +433,8 @@ runEmulatorApp initialRomPath = do
 
             case (mSessNow, menuOpen) of
                 (Just EmuSession{..}, False) -> do
-                    sampleCount <- readIORef (audioBufLen sessBus)
-                    writeIORef (audioBufLen sessBus) 0
+                    sampleCount <- readSlotInt sessBus slotAudioBufLen
+                    writeSlotInt sessBus slotAudioBufLen 0
                     if audioDev > 0
                         then do
                             when (sampleCount > 0) $

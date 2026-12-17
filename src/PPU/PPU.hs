@@ -9,9 +9,9 @@ import Data.Vector.Storable.Mutable qualified as SMV
 import Data.Word (Word16, Word32)
 import Data.Int (Int16, Int32)
 import Memory.Bus (readScalarInt, writeScalarInt)
-import Memory.Bus (Bus (bg2RefX, bg2RefY, bg3RefX, bg3RefY, lastBiosWord, ppuFlushHook, busScalars), raiseIrqFlag, read16, runVBlankDma, write16, runHBlankDma, read32)
+import Memory.Bus (Bus (lastBiosWord, ppuFlushHook, busScalars), ScalarSlot, slotBg2RefX, slotBg2RefY, slotBg3RefX, slotBg3RefY, readSlotI32, writeSlotI32, raiseIrqFlag, read16, runVBlankDma, write16, runHBlankDma, read32)
 import PPU.Render (RenderBuffers, renderScanlineRange)
-import Data.IORef (modifyIORef', writeIORef)
+import Data.IORef (writeIORef)
 import Control.Monad (when)
 
 deliverIrqs :: CPU -> Bus -> IO ()
@@ -58,10 +58,10 @@ beginScanline cpu bus rbufs fb line = do
         r2y <- read32 bus 0x0400002C
         r3x <- read32 bus 0x04000038
         r3y <- read32 bus 0x0400003C
-        writeIORef (bg2RefX bus) ((fromIntegral (r2x `shiftL` 4) :: Int32) `shiftR` 4)
-        writeIORef (bg2RefY bus) ((fromIntegral (r2y `shiftL` 4) :: Int32) `shiftR` 4)
-        writeIORef (bg3RefX bus) ((fromIntegral (r3x `shiftL` 4) :: Int32) `shiftR` 4)
-        writeIORef (bg3RefY bus) ((fromIntegral (r3y `shiftL` 4) :: Int32) `shiftR` 4)
+        writeSlotI32 bus slotBg2RefX ((fromIntegral (r2x `shiftL` 4) :: Int32) `shiftR` 4)
+        writeSlotI32 bus slotBg2RefY ((fromIntegral (r2y `shiftL` 4) :: Int32) `shiftR` 4)
+        writeSlotI32 bus slotBg3RefX ((fromIntegral (r3x `shiftL` 4) :: Int32) `shiftR` 4)
+        writeSlotI32 bus slotBg3RefY ((fromIntegral (r3y `shiftL` 4) :: Int32) `shiftR` 4)
 
         runVBlankDma bus
         when (testBit st3 3) $ raiseIrqFlag bus 0
@@ -80,10 +80,14 @@ enterHBlank cpu bus rbufs fb line = do
         pd2 <- fromIntegral <$> read16 bus 0x04000026 :: IO Int16
         pb3 <- fromIntegral <$> read16 bus 0x04000032 :: IO Int16
         pd3 <- fromIntegral <$> read16 bus 0x04000036 :: IO Int16
-        modifyIORef' (bg2RefX bus) (+ fromIntegral pb2)
-        modifyIORef' (bg2RefY bus) (+ fromIntegral pd2)
-        modifyIORef' (bg3RefX bus) (+ fromIntegral pb3)
-        modifyIORef' (bg3RefY bus) (+ fromIntegral pd3)
+        let addRef :: ScalarSlot -> Int16 -> IO ()
+            addRef sl d = do
+                cur <- readSlotI32 bus sl
+                writeSlotI32 bus sl (cur + fromIntegral d)
+        addRef slotBg2RefX pb2
+        addRef slotBg2RefY pd2
+        addRef slotBg3RefX pb3
+        addRef slotBg3RefY pd3
 
     dispstatNow <- read16 bus 0x04000004
     write16 bus 0x04000004 (setBit dispstatNow 1)

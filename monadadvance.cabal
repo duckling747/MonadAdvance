@@ -58,7 +58,7 @@ source-repository head
   location: https://github.com/duckling747/MonadAdvance.git
 
 common warnings
-    ghc-options: -Wall -O2 -fexpose-all-unfoldings -fspecialise-aggressively -flate-dmd-anal -fdicts-cheap
+    ghc-options: -Wall -O2 -funbox-strict-fields -fexpose-all-unfoldings -fspecialise-aggressively -flate-dmd-anal -fdicts-cheap
 
 library
     import:           warnings

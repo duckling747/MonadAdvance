@@ -14,6 +14,13 @@ module Memory.Bus
     , loadSaveFile
     , writeSaveFile
     , memoryAccessCycles
+    , ScalarSlot(..)
+    , slotPrefetchAfterFetch, slotSeqWait, slotOpenBus, slotCurPc, slotPrefetchEn
+    , slotBg2RefX, slotBg2RefY, slotBg3RefX, slotBg3RefY
+    , slotFifoAHead, slotFifoATail, slotFifoACount
+    , slotFifoBHead, slotFifoBTail, slotFifoBCount
+    , slotLatchA, slotLatchB, slotDma1Src, slotDma2Src, slotAudioBufLen
+    , readSlotInt, writeSlotInt, readSlotI32, writeSlotI32, readSlotW32, writeSlotW32
     , readScalarInt, writeScalarInt, readScalarW64, writeScalarW64
     , rdRom16, rdRom32, rdByteArr16, rdByteArr32
     ) where
@@ -59,8 +66,6 @@ data Bus = Bus
     , timersSub     :: {-# UNPACK #-} !(IOVector Word32)
     , flash         :: {-# UNPACK #-} !(IOVector Word8)
     , saveDirty     :: IORef Int
-    , dma1Src       :: IORef Word32
-    , dma2Src       :: IORef Word32
     , flashBank     :: IORef Int
     , flashState    :: IORef Word8
     , flashIdMode   :: IORef Bool
@@ -69,20 +74,8 @@ data Bus = Bus
     , eepromBits    :: IORef Int
     , eepromAddrBits :: IORef Int
     , halted        :: IORef Bool
-    , bg2RefX       :: IORef Int32
-    , bg2RefY       :: IORef Int32
-    , bg3RefX       :: IORef Int32
-    , bg3RefY       :: IORef Int32
     , fifoABuf      :: {-# UNPACK #-} !(IOVector Int8)
-    , fifoAHead     :: IORef Int
-    , fifoATail     :: IORef Int
-    , fifoACount    :: IORef Int
     , fifoBBuf      :: {-# UNPACK #-} !(IOVector Int8)
-    , fifoBHead     :: IORef Int
-    , fifoBTail     :: IORef Int
-    , fifoBCount    :: IORef Int
-    , latchA        :: IORef Int8
-    , latchB        :: IORef Int8
     , dsHistA       :: {-# UNPACK #-} !(IOVector Double)
     , dsHistB       :: {-# UNPACK #-} !(IOVector Double)
     , xfeedBufL     :: {-# UNPACK #-} !(IOVector Double)
@@ -91,7 +84,6 @@ data Bus = Bus
     , hleLastWav    :: {-# UNPACK #-} !(IOVector Word32)
     , hleLastPtr    :: {-# UNPACK #-} !(IOVector Word32)
     , audioBuf      :: {-# UNPACK #-} !(SMV.IOVector Float)
-    , audioBufLen   :: IORef Int
     , audioCycleSub :: IORef Word32
     , audioRateNum  :: IORef Word32
     , psgLfsr       :: IORef Word16
@@ -131,6 +123,62 @@ data Bus = Bus
     , tiltY           :: IORef Word16
     , busScalars      :: MV.IOVector Word64
     }
+
+newtype ScalarSlot = ScalarSlot Int
+
+slotPrefetchAfterFetch, slotSeqWait, slotOpenBus, slotCurPc, slotPrefetchEn :: ScalarSlot
+slotPrefetchAfterFetch = ScalarSlot 18
+slotSeqWait            = ScalarSlot 19
+slotOpenBus            = ScalarSlot 20
+slotCurPc              = ScalarSlot 21
+slotPrefetchEn         = ScalarSlot 29
+
+slotBg2RefX, slotBg2RefY, slotBg3RefX, slotBg3RefY :: ScalarSlot
+slotBg2RefX = ScalarSlot 30
+slotBg2RefY = ScalarSlot 31
+slotBg3RefX = ScalarSlot 32
+slotBg3RefY = ScalarSlot 33
+
+slotFifoAHead, slotFifoATail, slotFifoACount :: ScalarSlot
+slotFifoAHead  = ScalarSlot 34
+slotFifoATail  = ScalarSlot 35
+slotFifoACount = ScalarSlot 37
+
+slotFifoBHead, slotFifoBTail, slotFifoBCount :: ScalarSlot
+slotFifoBHead  = ScalarSlot 38
+slotFifoBTail  = ScalarSlot 39
+slotFifoBCount = ScalarSlot 40
+
+slotLatchA, slotLatchB, slotDma1Src, slotDma2Src, slotAudioBufLen :: ScalarSlot
+slotLatchA      = ScalarSlot 41
+slotLatchB      = ScalarSlot 42
+slotDma1Src     = ScalarSlot 43
+slotDma2Src     = ScalarSlot 44
+slotAudioBufLen = ScalarSlot 45
+
+{-# INLINE readSlotInt #-}
+readSlotInt :: Bus -> ScalarSlot -> IO Int
+readSlotInt Bus{..} (ScalarSlot i) = fromIntegral <$> MV.unsafeRead busScalars i
+
+{-# INLINE writeSlotInt #-}
+writeSlotInt :: Bus -> ScalarSlot -> Int -> IO ()
+writeSlotInt Bus{..} (ScalarSlot i) x = MV.unsafeWrite busScalars i (fromIntegral x)
+
+{-# INLINE readSlotI32 #-}
+readSlotI32 :: Bus -> ScalarSlot -> IO Int32
+readSlotI32 Bus{..} (ScalarSlot i) = fromIntegral <$> MV.unsafeRead busScalars i
+
+{-# INLINE writeSlotI32 #-}
+writeSlotI32 :: Bus -> ScalarSlot -> Int32 -> IO ()
+writeSlotI32 Bus{..} (ScalarSlot i) x = MV.unsafeWrite busScalars i (fromIntegral (fromIntegral x :: Word32))
+
+{-# INLINE readSlotW32 #-}
+readSlotW32 :: Bus -> ScalarSlot -> IO Word32
+readSlotW32 Bus{..} (ScalarSlot i) = fromIntegral <$> MV.unsafeRead busScalars i
+
+{-# INLINE writeSlotW32 #-}
+writeSlotW32 :: Bus -> ScalarSlot -> Word32 -> IO ()
+writeSlotW32 Bus{..} (ScalarSlot i) x = MV.unsafeWrite busScalars i (fromIntegral x)
 
 {-# INLINE readScalarW64 #-}
 readScalarW64 :: MV.IOVector Word64 -> Int -> IO Word64
@@ -205,8 +253,6 @@ newBus cart = do
     timersSub     <- MV.replicate 4 0
     flash         <- MV.replicate 0x20000 0xFF
     saveDirty     <- newIORef 0
-    dma1Src       <- newIORef 0
-    dma2Src       <- newIORef 0
     flashBank     <- newIORef 0
     flashState    <- newIORef 0
     flashIdMode   <- newIORef False
@@ -215,20 +261,8 @@ newBus cart = do
     eepromBits    <- newIORef 0
     eepromAddrBits <- newIORef 0
     halted        <- newIORef False
-    bg2RefX       <- newIORef 0
-    bg2RefY       <- newIORef 0
-    bg3RefX       <- newIORef 0
-    bg3RefY       <- newIORef 0
     fifoABuf      <- MV.replicate 32 0
-    fifoAHead     <- newIORef 0
-    fifoATail     <- newIORef 0
-    fifoACount    <- newIORef 0
     fifoBBuf      <- MV.replicate 32 0
-    fifoBHead     <- newIORef 0
-    fifoBTail     <- newIORef 0
-    fifoBCount    <- newIORef 0
-    latchA        <- newIORef 0
-    latchB        <- newIORef 0
     dsHistA       <- MV.replicate 8 0
     dsHistB       <- MV.replicate 8 0
     xfeedBufL     <- MV.replicate 32 0
@@ -237,7 +271,6 @@ newBus cart = do
     hleLastWav    <- MV.replicate 12 0
     hleLastPtr    <- MV.replicate 12 0
     audioBuf      <- SMV.replicate 8192 0
-    audioBufLen   <- newIORef 0
     audioCycleSub <- newIORef 0
     audioRateNum  <- newIORef 375
     psgLfsr       <- newIORef 0x7FFF
@@ -591,13 +624,13 @@ write8 bus@Bus{..} addr val = case addr `shiftR` 24 of
         0x83 -> do
             MV.write ioRegs 0x83 (val .&. complement 0x88)
             when (testBit val 3) $ do
-                writeIORef' fifoAHead 0
-                writeIORef' fifoATail 0
-                writeIORef' fifoACount 0
+                writeSlotInt bus slotFifoAHead 0
+                writeSlotInt bus slotFifoATail 0
+                writeSlotInt bus slotFifoACount 0
             when (testBit val 7) $ do
-                writeIORef' fifoBHead 0
-                writeIORef' fifoBTail 0
-                writeIORef' fifoBCount 0
+                writeSlotInt bus slotFifoBHead 0
+                writeSlotInt bus slotFifoBTail 0
+                writeSlotInt bus slotFifoBCount 0
         0x84 ->
             if not (testBit val 7)
                 then do
@@ -614,19 +647,19 @@ write8 bus@Bus{..} addr val = case addr `shiftR` 24 of
                     cur <- MV.read ioRegs 0x84
                     MV.write ioRegs 0x84 ((cur .&. 0x0F) .|. 0x80)
         off | off >= 0xA0 && off <= 0xA3 -> do
-            cnt <- readIORef fifoACount
+            cnt <- readSlotInt bus slotFifoACount
             when (cnt < 32) $ do
-                tl <- readIORef fifoATail
+                tl <- readSlotInt bus slotFifoATail
                 MV.unsafeWrite fifoABuf tl (fromIntegral val)
-                writeIORef' fifoATail ((tl + 1) .&. 31)
-                writeIORef' fifoACount (cnt + 1)
+                writeSlotInt bus slotFifoATail ((tl + 1) .&. 31)
+                writeSlotInt bus slotFifoACount (cnt + 1)
         off | off >= 0xA4 && off <= 0xA7 -> do
-            cnt <- readIORef fifoBCount
+            cnt <- readSlotInt bus slotFifoBCount
             when (cnt < 32) $ do
-                tl <- readIORef fifoBTail
+                tl <- readSlotInt bus slotFifoBTail
                 MV.unsafeWrite fifoBBuf tl (fromIntegral val)
-                writeIORef' fifoBTail ((tl + 1) .&. 31)
-                writeIORef' fifoBCount (cnt + 1)
+                writeSlotInt bus slotFifoBTail ((tl + 1) .&. 31)
+                writeSlotInt bus slotFifoBCount (cnt + 1)
         0xBB -> do
             old <- MV.read ioRegs 0xBB
             MV.write ioRegs 0xBB val
@@ -634,27 +667,27 @@ write8 bus@Bus{..} addr val = case addr `shiftR` 24 of
         off | off >= 0xBC && off <= 0xBF -> do
             MV.write ioRegs (fromIntegral off) val
             when (off == 0xBF) $
-                read32 bus 0x040000BC >>= writeIORef' dma1Src
+                read32 bus 0x040000BC >>= writeSlotW32 bus slotDma1Src
         0xC7 -> do
             old <- MV.read ioRegs 0xC7
             MV.write ioRegs 0xC7 val
             let rising = not (testBit old 7) && testBit val 7
                 isFifo = testBit val 7 && ((val `shiftR` 4) .&. 3) == 3
             when (rising && isFifo) $ do
-                read32 bus 0x040000BC >>= writeIORef' dma1Src
+                read32 bus 0x040000BC >>= writeSlotW32 bus slotDma1Src
                 serviceFifoDrq bus 1
             when rising $ runDmaIfTriggered bus 1
         off | off >= 0xC8 && off <= 0xCB -> do
             MV.write ioRegs (fromIntegral off) val
             when (off == 0xCB) $
-                read32 bus 0x040000C8 >>= writeIORef' dma2Src
+                read32 bus 0x040000C8 >>= writeSlotW32 bus slotDma2Src
         0xD3 -> do
             old <- MV.read ioRegs 0xD3
             MV.write ioRegs 0xD3 val
             let rising = not (testBit old 7) && testBit val 7
                 isFifo = testBit val 7 && ((val `shiftR` 4) .&. 3) == 3
             when (rising && isFifo) $ do
-                read32 bus 0x040000C8 >>= writeIORef' dma2Src
+                read32 bus 0x040000C8 >>= writeSlotW32 bus slotDma2Src
                 serviceFifoDrq bus 2
             when rising $ runDmaIfTriggered bus 2
         0xDF -> do
@@ -730,40 +763,40 @@ write8 bus@Bus{..} addr val = case addr `shiftR` 24 of
             MV.write ioRegs (fromIntegral off) val
             when (off == 0x2B) $ do
                 raw <- read32 bus 0x04000028
-                writeIORef bg2RefX ((fromIntegral (raw `shiftL` 4) :: Int32) `shiftR` 4)
+                writeSlotI32 bus slotBg2RefX ((fromIntegral (raw `shiftL` 4) :: Int32) `shiftR` 4)
             when (off == 0x2F) $ do
                 raw <- read32 bus 0x0400002C
-                writeIORef bg2RefY ((fromIntegral (raw `shiftL` 4) :: Int32) `shiftR` 4)
+                writeSlotI32 bus slotBg2RefY ((fromIntegral (raw `shiftL` 4) :: Int32) `shiftR` 4)
             when (off == 0x3B) $ do
                 raw <- read32 bus 0x04000038
-                writeIORef bg3RefX ((fromIntegral (raw `shiftL` 4) :: Int32) `shiftR` 4)
+                writeSlotI32 bus slotBg3RefX ((fromIntegral (raw `shiftL` 4) :: Int32) `shiftR` 4)
             when (off == 0x3F) $ do
                 raw <- read32 bus 0x0400003C
-                writeIORef bg3RefY ((fromIntegral (raw `shiftL` 4) :: Int32) `shiftR` 4)
+                writeSlotI32 bus slotBg3RefY ((fromIntegral (raw `shiftL` 4) :: Int32) `shiftR` 4)
 
         off | off >= 0x28 && off <= 0x2B -> do
             MV.write ioRegs (fromIntegral off) val
             when (off == 0x2B) $ do
                 raw <- read32 bus 0x04000028
-                writeIORef bg2RefX ((fromIntegral (raw `shiftL` 4) :: Int32) `shiftR` 4)
+                writeSlotI32 bus slotBg2RefX ((fromIntegral (raw `shiftL` 4) :: Int32) `shiftR` 4)
 
         off | off >= 0x2C && off <= 0x2F -> do
             MV.write ioRegs (fromIntegral off) val
             when (off == 0x2F) $ do
                 raw <- read32 bus 0x0400002C
-                writeIORef bg2RefY ((fromIntegral (raw `shiftL` 4) :: Int32) `shiftR` 4)
+                writeSlotI32 bus slotBg2RefY ((fromIntegral (raw `shiftL` 4) :: Int32) `shiftR` 4)
 
         off | off >= 0x38 && off <= 0x3B -> do
             MV.write ioRegs (fromIntegral off) val
             when (off == 0x3B) $ do
                 raw <- read32 bus 0x04000038
-                writeIORef bg3RefX ((fromIntegral (raw `shiftL` 4) :: Int32) `shiftR` 4)
+                writeSlotI32 bus slotBg3RefX ((fromIntegral (raw `shiftL` 4) :: Int32) `shiftR` 4)
 
         off | off >= 0x3C && off <= 0x3F -> do
             MV.write ioRegs (fromIntegral off) val
             when (off == 0x3F) $ do
                 raw <- read32 bus 0x0400003C
-                writeIORef bg3RefY ((fromIntegral (raw `shiftL` 4) :: Int32) `shiftR` 4)
+                writeSlotI32 bus slotBg3RefY ((fromIntegral (raw `shiftL` 4) :: Int32) `shiftR` 4)
 
         off | off < 0x400 -> MV.write ioRegs (fromIntegral off) val
 
@@ -896,16 +929,16 @@ writeEepromBit Bus{..} bitVal = do
 write32 :: Bus -> Word32 -> Word32 -> IO ()
 write32 bus@Bus{..} addr val =
     let aligned = addr .&. complement 3
-        pushWord buf tailRef cntRef = do
-            cnt <- readIORef cntRef
+        pushWord buf tailSlot cntSlot = do
+            cnt <- readSlotInt bus cntSlot
             when (cnt + 4 <= 32) $ do
-                tl <- readIORef tailRef
+                tl <- readSlotInt bus tailSlot
                 MV.unsafeWrite buf tl               (fromIntegral (val .&. 0xFF))
                 MV.unsafeWrite buf ((tl + 1) .&. 31) (fromIntegral ((val `shiftR` 8) .&. 0xFF))
                 MV.unsafeWrite buf ((tl + 2) .&. 31) (fromIntegral ((val `shiftR` 16) .&. 0xFF))
                 MV.unsafeWrite buf ((tl + 3) .&. 31) (fromIntegral ((val `shiftR` 24) .&. 0xFF))
-                writeIORef' tailRef ((tl + 4) .&. 31)
-                writeIORef' cntRef (cnt + 4)
+                writeSlotInt bus tailSlot ((tl + 4) .&. 31)
+                writeSlotInt bus cntSlot (cnt + 4)
 
     in case addr `shiftR` 24 of
         r | r == 0x0E || r == 0x0F ->
@@ -917,8 +950,8 @@ write32 bus@Bus{..} addr val =
         0x06 -> flushPpuMidScanline bus >> wrByteArr32 vram (vramOffset aligned) val
         0x07 -> flushPpuMidScanline bus >> wrByteArr32 oam (fromIntegral (aligned .&. 0x3FC)) val
         _ -> case aligned of
-            0x040000A0 -> pushWord fifoABuf fifoATail fifoACount
-            0x040000A4 -> pushWord fifoBBuf fifoBTail fifoBCount
+            0x040000A0 -> pushWord fifoABuf slotFifoATail slotFifoACount
+            0x040000A4 -> pushWord fifoBBuf slotFifoBTail slotFifoBCount
             _ -> do
                 write16 bus aligned       (fromIntegral val)
                 write16 bus (aligned + 2) (fromIntegral (val `shiftR` 16))
@@ -1070,35 +1103,35 @@ onTimerAudioOverflow bus@Bus{..} timerIdx = do
             | dst == 0x040000A4 = runFifoDma bus 2 dst
             | otherwise = pure ()
 
-        consumeFifo buf headRef cntRef latch histVec dst = do
-            prev <- readIORef latch
+        consumeFifo buf headSlot cntSlot latchSlot histVec dst = do
+            prev <- (fromIntegral <$> readSlotInt bus latchSlot) :: IO Int8
             MV.unsafeWrite histVec 6 (fromIntegral prev / 128.0)
-            cnt <- readIORef cntRef
+            cnt <- readSlotInt bus cntSlot
             if cnt > 0
                 then do
-                    hd <- readIORef headRef
+                    hd <- readSlotInt bus headSlot
                     s  <- MV.unsafeRead buf hd
-                    writeIORef' latch s
-                    writeIORef' headRef ((hd + 1) .&. 31)
+                    writeSlotInt bus latchSlot (fromIntegral s)
+                    writeSlotInt bus headSlot ((hd + 1) .&. 31)
                     let !cnt' = cnt - 1
-                    writeIORef' cntRef cnt'
+                    writeSlotInt bus cntSlot cnt'
                     when (cnt' <= 16) $
                         refillFifo dst
                 else do
                     refillFifo dst
-                    cnt2 <- readIORef cntRef
+                    cnt2 <- readSlotInt bus cntSlot
                     when (cnt2 > 0) $ do
-                        hd <- readIORef headRef
+                        hd <- readSlotInt bus headSlot
                         s  <- MV.unsafeRead buf hd
-                        writeIORef' latch s
-                        writeIORef' headRef ((hd + 1) .&. 31)
-                        writeIORef' cntRef (cnt2 - 1)
+                        writeSlotInt bus latchSlot (fromIntegral s)
+                        writeSlotInt bus headSlot ((hd + 1) .&. 31)
+                        writeSlotInt bus cntSlot (cnt2 - 1)
 
     when (timerA == timerIdx) $
-        consumeFifo fifoABuf fifoAHead fifoACount latchA dsHistA 0x040000A0
+        consumeFifo fifoABuf slotFifoAHead slotFifoACount slotLatchA dsHistA 0x040000A0
 
     when (timerB == timerIdx) $
-        consumeFifo fifoBBuf fifoBHead fifoBCount latchB dsHistB 0x040000A4
+        consumeFifo fifoBBuf slotFifoBHead slotFifoBCount slotLatchB dsHistB 0x040000A4
 
 
 
@@ -1106,26 +1139,26 @@ onTimerAudioOverflow bus@Bus{..} timerIdx = do
 
 
 serviceFifoDrq :: Bus -> Int -> IO ()
-serviceFifoDrq bus@Bus{..} ch
+serviceFifoDrq bus ch
     | ch == 1 = do
-        c1 <- readIORef fifoACount
+        c1 <- readSlotInt bus slotFifoACount
         when (c1 <= 16) $ runFifoDma bus 1 0x040000A0
-        c2 <- readIORef fifoACount
+        c2 <- readSlotInt bus slotFifoACount
         when (c2 <= 16) $ runFifoDma bus 1 0x040000A0
     | ch == 2 = do
-        c1 <- readIORef fifoBCount
+        c1 <- readSlotInt bus slotFifoBCount
         when (c1 <= 16) $ runFifoDma bus 2 0x040000A4
-        c2 <- readIORef fifoBCount
+        c2 <- readSlotInt bus slotFifoBCount
         when (c2 <= 16) $ runFifoDma bus 2 0x040000A4
     | otherwise = pure ()
 
 runFifoDma :: Bus -> Int -> Word32 -> IO ()
-runFifoDma bus@Bus{..} ch expectedDst
+runFifoDma bus ch expectedDst
     | ch /= 1 && ch /= 2 = pure ()
     | otherwise = do
         let base = 0x040000B0 + fromIntegral (ch * 12)
             fifoDst = if ch == 1 then 0x040000A0 else 0x040000A4
-            srcRef  = if ch == 1 then dma1Src else dma2Src
+            srcSlot = if ch == 1 then slotDma1Src else slotDma2Src
 
         ctrl <- read16 bus (base + 10)
         dst  <- read32 bus (base + 4)
@@ -1134,7 +1167,7 @@ runFifoDma bus@Bus{..} ch expectedDst
             timing  = (ctrl `shiftR` 12) .&. 3
 
         when (enabled && timing == 3 && expectedDst == fifoDst && dst == fifoDst) $ do
-            src <- readIORef srcRef
+            src <- readSlotW32 bus srcSlot
             let region = src `shiftR` 24
                 validSrc = region == 0x02 || region == 0x03
                            || (region >= 0x08 && region <= 0x0D)
@@ -1164,7 +1197,7 @@ runFifoDma bus@Bus{..} ch expectedDst
                         1 -> src - 16
                         2 -> src
                         _ -> src + 16
-                writeIORef' srcRef nextSrc
+                writeSlotW32 bus srcSlot nextSrc
                 when (not (testBit ctrl 9)) $
                     write8Raw bus (base + 11) (fromIntegral ((ctrl `shiftR` 8) .&. 0x7F))
 
@@ -1264,7 +1297,7 @@ stepAudioMixer bus@Bus{..} cycles = do
         sndCntX <- read16 bus 0x04000084
 
         if not (testBit sndCntX 7)
-            then writeIORef' audioBufLen 0
+            then writeSlotInt bus slotAudioBufLen 0
             else do
                 sndCntL <- read16 bus 0x04000080
                 sndCntH <- read16 bus 0x04000082
@@ -1341,8 +1374,8 @@ stepAudioMixer bus@Bus{..} cycles = do
                     !fracA  = max 0.0 (min 1.0 ((curTA - relTA) / spanA))
                     !spanB  = max 1.0 (65536.0 - relTB)
                     !fracB  = max 0.0 (min 1.0 ((curTB - relTB) / spanB))
-                rawA0     <- readIORef latchA
-                rawB0     <- readIORef latchB
+                rawA0     <- (fromIntegral <$> readSlotInt bus slotLatchA) :: IO Int8
+                rawB0     <- (fromIntegral <$> readSlotInt bus slotLatchB) :: IO Int8
                 prevA0    <- MV.unsafeRead dsHistA 6
                 prevB0    <- MV.unsafeRead dsHistB 6
                 s1A0      <- MV.unsafeRead dsHistA 4
@@ -1532,9 +1565,9 @@ stepAudioMixer bus@Bus{..} cycles = do
                                 genOneSample (idx + 2) (n - 1) p1w p2w p3w p4w lfsr' f1A la f1B lb c3 dryL dryR noDcL noDcR bassMono ((xfIdx + 1) .&. 31) fastL' slowL' fastR' slowR'
                             else genOneSample idx 0 p1w p2w p3w p4w lfsr' f1A la f1B lb c3 dryL dryR noDcL noDcR bassMono ((xfIdx + 1) .&. 31) fastL' slowL' fastR' slowR'
 
-                prevLen <- readIORef audioBufLen
+                prevLen <- readSlotInt bus slotAudioBufLen
                 nextLen <- genOneSample prevLen samples p10 p20 p30 p40 lfsr0 s1A0 s2A0 s1B0 s2B0 prevC30 prevInL0 prevInR0 dcOutL0 dcOutR0 lp1L0 xfIdx0 envFastL0 envSlowL0 envFastR0 envSlowR0
-                writeIORef' audioBufLen nextLen
+                writeSlotInt bus slotAudioBufLen nextLen
 
 runVBlankDma :: Bus -> IO ()
 runVBlankDma bus = forM_ (enumFromTo 0 3) $ \ch -> runDmaChannel bus ch 1
@@ -1861,6 +1894,7 @@ updateWaitStates Bus{..} = do
     MV.unsafeWrite waitStates 14 sramN
     MV.unsafeWrite waitStates 15 sramN
     MV.unsafeWrite waitStates 16 pfEn
+    writeSlotInt Bus{..} slotPrefetchEn pfEn
 
 
 flushPpuMidScanline :: Bus -> IO ()

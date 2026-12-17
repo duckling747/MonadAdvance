@@ -17,8 +17,7 @@ import Data.Vector.Storable.Mutable qualified as SMV
 import Data.Vector.Unboxed.Mutable (IOVector)
 import Data.Vector.Unboxed.Mutable qualified as MV
 import Data.Word (Word8, Word16, Word32)
-import Memory.Bus (Bus(..), rdByteArr16, rdByteArr32)
-import Data.IORef (readIORef)
+import Memory.Bus (Bus(..), slotBg2RefX, slotBg2RefY, slotBg3RefX, slotBg3RefY, readSlotI32, rdByteArr16, rdByteArr32)
 import qualified Data.Vector.Unboxed as UV
 
 
@@ -123,10 +122,12 @@ renderScanlineRange bus RenderBuffers{..} fb y xStart xEnd =
         else do
             backdrop <- (.&. 0x7FFF) <$> readPal16 bus 0
 
+            let !hasObjOrWin = testBit dispcnt 12 || testBit dispcnt 15
             MV.set rbBgPresent 0
-            MV.set rbObjPrio 4
-            MV.set rbObjSemi 0
-            MV.set rbObjWin 0
+            when hasObjOrWin $ do
+                MV.set rbObjPrio 4
+                MV.set rbObjSemi 0
+                MV.set rbObjWin 0
 
             let bgColor   = rbBgColor
                 bgPrio    = rbBgPrio
@@ -204,8 +205,8 @@ renderScanlineRange bus RenderBuffers{..} fb y xStart xEnd =
                         let pageBase = if testBit dispcnt 4 then 0xA000 else 0
                         pa <- fromIntegral <$> readIo16 bus 0x20 :: IO Int16
                         pc <- fromIntegral <$> readIo16 bus 0x24 :: IO Int16
-                        startX <- readIORef (bg2RefX bus)
-                        startY <- readIORef (bg2RefY bus)
+                        startX <- readSlotI32 bus slotBg2RefX
+                        startY <- readSlotI32 bus slotBg2RefY
                         let goM5 !x
                                 | x >= 240 = pure ()
                                 | otherwise = do
@@ -567,16 +568,16 @@ renderAffineBgLine bus bgColor bgPrio bgPresent winMask y bg = do
         dim        = 128 `shiftL` fromIntegral sizeCode :: Int
         tilesDim   = dim `shiftR` 3
         regBase    = if bg == 2 then 0x20 else 0x30
-        refXVar    = if bg == 2 then bg2RefX bus else bg3RefX bus
-        refYVar    = if bg == 2 then bg2RefY bus else bg3RefY bus
+        refXSlot   = if bg == 2 then slotBg2RefX else slotBg3RefX
+        refYSlot   = if bg == 2 then slotBg2RefY else slotBg3RefY
 
     pa <- fromIntegral <$> readIo16 bus regBase       :: IO Int16
     pb <- fromIntegral <$> readIo16 bus (regBase + 2) :: IO Int16
     pc <- fromIntegral <$> readIo16 bus (regBase + 4) :: IO Int16
     pd <- fromIntegral <$> readIo16 bus (regBase + 6) :: IO Int16
 
-    startX0 <- readIORef refXVar
-    startY0 <- readIORef refYVar
+    startX0 <- readSlotI32 bus refXSlot
+    startY0 <- readSlotI32 bus refYSlot
     let useMosH = mosEn && bgMosH > 1
         yBack   = if mosEn && bgMosV > 1 then fromIntegral (y `mod` bgMosV) :: Int32 else 0
         startX = startX0 - fromIntegral pb * yBack

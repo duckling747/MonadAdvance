@@ -4,7 +4,7 @@ module Memory.Bus
     ( Bus(..)
     , newBus
     , read8, read16, read32
-    , write8, write16, write32
+    , write8, write8Raw, write16, write32
     , traceAudio
     , resetRam
     , raiseIrqFlag
@@ -469,6 +469,9 @@ read8 Bus{..} addr = case addr `shiftR` 24 of
                                     !b2 = if testBit s3 7 && l3 > 0 then 0x04 else 0
                                     !b3 = if e4 > 0 then 0x08 else 0
                                 pure ((base84 .&. 0x80) .|. b0 .|. b1 .|. b2 .|. b3)
+                else if off == 0xB8 || off == 0xB9 || off == 0xC4 || off == 0xC5
+                     || off == 0xD0 || off == 0xD1 || off == 0xDC || off == 0xDD
+                    then pure 0
                 else if off < 0x400
                     then MV.read ioRegs (fromIntegral off)
                     else pure 0
@@ -536,7 +539,9 @@ read16 bus@Bus{..} addr =
         0x02 -> rdByteArr16 ewram (fromIntegral (aligned .&. 0x3FFFF))
         0x03 -> rdByteArr16 iwram (fromIntegral (aligned .&. 0x7FFF))
         0x04 -> let off = aligned .&. 0xFFFFFF
-                in if off < 0x400 && off /= 0x84 && (off < 0x90 || off > 0x9F)
+                in if off == 0xB8 || off == 0xC4 || off == 0xD0 || off == 0xDC
+                    then pure 0
+                else if off < 0x400 && off /= 0x84 && (off < 0x90 || off > 0x9F)
                     then rdByteArr16 ioRegs (fromIntegral off)
                     else do
                         b0 <- fromIntegral <$> read8 bus aligned
@@ -685,6 +690,14 @@ write8 bus@Bus{..} addr val = case addr `shiftR` 24 of
                     writeIORef' psgLen2 0
                     writeIORef' psgLen3 0
                     writeIORef' psgLen4 0
+                    writeSlotInt bus slotFifoAHead 0
+                    writeSlotInt bus slotFifoATail 0
+                    writeSlotInt bus slotFifoACount 0
+                    writeSlotInt bus slotLatchA 0
+                    writeSlotInt bus slotFifoBHead 0
+                    writeSlotInt bus slotFifoBTail 0
+                    writeSlotInt bus slotFifoBCount 0
+                    writeSlotInt bus slotLatchB 0
                 else do
                     cur <- MV.read ioRegs 0x84
                     MV.write ioRegs 0x84 ((cur .&. 0x0F) .|. 0x80)
@@ -777,6 +790,19 @@ write8 bus@Bus{..} addr val = case addr `shiftR` 24 of
 
         0x130 -> pure ()
         0x131 -> pure ()
+        off | off == 0x132 || off == 0x133 -> do
+            MV.write ioRegs (fromIntegral off) val
+            keyIn  <- rdByteArr16 ioRegs 0x130
+            keyCnt <- rdByteArr16 ioRegs 0x132
+            let irqEn   = testBit keyCnt 14
+                andMode = testBit keyCnt 15
+                selMask = keyCnt .&. 0x03FF
+                pressed = complement keyIn .&. 0x03FF
+                matched = if andMode
+                            then selMask /= 0 && (pressed .&. selMask) == selMask
+                            else (pressed .&. selMask) /= 0
+            when (irqEn && matched) $
+                raiseIrqFlag bus 12
 
         0x200 -> do
             MV.write ioRegs 0x200 val
@@ -801,7 +827,16 @@ write8 bus@Bus{..} addr val = case addr `shiftR` 24 of
 
         0x301 -> do
             MV.write ioRegs 0x301 val
-            writeIORef halted True >> writeScalarInt busScalars 27 1
+            ie16 <- rdByteArr16 ioRegs 0x200
+            if16 <- rdByteArr16 ioRegs 0x202
+            when ((ie16 .&. if16) == 0) $
+                writeIORef halted True >> writeScalarInt busScalars 27 1
+
+        0x04 -> do
+            cur <- MV.read ioRegs 0x04
+            MV.write ioRegs 0x04 ((cur .&. 0x07) .|. (val .&. 0xF8))
+
+        0x06 -> pure ()
 
         off | off < 0x58 && off /= 0x04 && off /= 0x06 -> do
             flushPpuMidScanline bus
@@ -867,7 +902,7 @@ write8 bus@Bus{..} addr val = case addr `shiftR` 24 of
     0x07 -> pure ()
     r | r == 0x0E || r == 0x0F ->
         case cartSaveType of
-            SaveSRAM -> MV.write flash (fromIntegral (addr .&. 0x7FFF)) val >> writeIORef' saveDirty 120
+            SaveSRAM -> MV.write flash (fromIntegral (addr .&. 0x7FFF)) val >> writeScalarInt busScalars 12 120
             _ -> do
                 let off = addr .&. 0xFFFF
                 st <- readIORef flashState
@@ -882,15 +917,16 @@ write8 bus@Bus{..} addr val = case addr `shiftR` 24 of
                     (3, 0x0000, b)    -> writeIORef flashBank (fromIntegral (b .&. 1)) >> writeIORef flashState 0
                     (4, 0x5555, 0xAA) -> writeIORef flashState 6
                     (6, 0x2AAA, 0x55) -> writeIORef flashState 7
-                    (7, 0x5555, 0x10) -> MV.set flash 0xFF >> writeIORef flashState 0
+                    (7, 0x5555, 0x10) -> MV.set flash 0xFF >> writeScalarInt busScalars 12 120 >> writeIORef flashState 0
                     (7, _,      0x30) -> do
                         bank <- readIORef flashBank
                         let sector = fromIntegral (off .&. 0xF000)
                         MV.set (MV.slice (bank * 0x10000 + sector) 0x1000 flash) 0xFF
+                        writeScalarInt busScalars 12 120
                         writeIORef flashState 0
                     (5, _,      b)    -> do
                         bank <- readIORef flashBank
-                        MV.write flash (bank * 0x10000 + fromIntegral off) b >> writeIORef' saveDirty 120
+                        MV.write flash (bank * 0x10000 + fromIntegral off) b >> writeScalarInt busScalars 12 120
                         writeIORef flashState 0
                     (_, _,      0xF0) -> writeIORef flashIdMode False >> writeIORef flashState 0
                     _                 -> writeIORef flashState 0
@@ -934,7 +970,7 @@ flushPendingEeprom6Bit Bus{..} = do
                     let byteVal = fromIntegral ((val64 `shiftR` ((7 - i) * 8)) .&. 0xFF) :: Word8
                     MV.write flash (base + i) byteVal
                 writeIORef eepromAddrBits 6
-                writeIORef' saveDirty 120
+                writeScalarInt busScalars 12 120
                 writeIORef eepromBuffer []
             (1 : 1 : rest) | length buf == 9 -> do
                 let blockAddr = fromIntegral (bitsToWord (take 6 rest)) :: Int
@@ -963,7 +999,7 @@ writeEepromBit Bus{..} bitVal = do
             forM_ [0..7] $ \i -> do
                 let byteVal = fromIntegral ((val64 `shiftR` ((7 - i) * 8)) .&. 0xFF) :: Word8
                 MV.write flash (base + i) byteVal
-            writeIORef' saveDirty 120
+            writeScalarInt busScalars 12 120
         doRead6 rest = do
             let blockAddr = fromIntegral (bitsToWord (take 6 rest)) :: Int
                 base      = blockAddr * 8
@@ -1007,7 +1043,7 @@ writeEepromBit Bus{..} bitVal = do
                 let byteVal = fromIntegral ((val64 `shiftR` ((7 - i) * 8)) .&. 0xFF) :: Word8
                 MV.write flash (base + i) byteVal
             writeIORef eepromAddrBits 14
-            writeIORef' saveDirty 120
+            writeScalarInt busScalars 12 120
             writeIORef eepromBuffer []
         _ | len > 82 -> writeIORef eepromBuffer []
         _ -> writeIORef eepromBuffer nextBuf
@@ -1710,7 +1746,7 @@ executeDmaTransfer :: Bus -> Int -> Word32 -> Word16 -> IO ()
 executeDmaTransfer bus ch base ctrl = do
         rawSrc <- read32 bus base
         rawDst <- read32 bus (base + 4)
-        rawCnt <- fromIntegral <$> read16 bus (base + 8)
+        rawCnt <- fromIntegral <$> rdByteArr16 (ioRegs bus) (fromIntegral (base - 0x04000000 + 8))
             :: IO Word32
 
         let count =
@@ -1787,6 +1823,8 @@ executeDmaTransfer bus ch base ctrl = do
         when (not (testBit ctrl 9)) $
             write8Raw bus (base + 11)
                 (fromIntegral ((ctrl `shiftR` 8) .&. 0x7F))
+        when (testBit ctrl 14) $
+            raiseIrqFlag bus (8 + ch)
 
 
 toBcd :: Int -> Word8

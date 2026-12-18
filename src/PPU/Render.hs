@@ -150,8 +150,8 @@ renderScanlineRange bus RenderBuffers{..} fb y xStart xEnd =
                     vofs <- readIo16 bus (0x12 + bg * 4)
                     mos  <- if testBit cnt 6 then readIo16 bus 0x4C else pure 0
                     vGen <- readScalarW64 (busScalars bus) 15
-                    let !sig = (vGen `shiftL` 36)
-                           .|. ((fromIntegral cnt :: Word64) `shiftL` 20)
+                    let !sig = (vGen `shiftL` 42)
+                           .|. ((fromIntegral cnt :: Word64) `shiftL` 26)
                            .|. ((fromIntegral (mos .&. 0xFF) :: Word64) `shiftL` 18)
                            .|. ((fromIntegral (hofs .&. 0x1FF) :: Word64) `shiftL` 9)
                            .|. fromIntegral (vofs .&. 0x1FF)

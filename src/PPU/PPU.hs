@@ -9,7 +9,7 @@ import Data.Vector.Storable.Mutable qualified as SMV
 import Data.Word (Word16, Word32)
 import Data.Int (Int16, Int32)
 import Memory.Bus (readScalarInt, writeScalarInt)
-import Memory.Bus (Bus (lastBiosWord, ppuFlushHook, busScalars), ScalarSlot, slotBg2RefX, slotBg2RefY, slotBg3RefX, slotBg3RefY, readSlotI32, writeSlotI32, raiseIrqFlag, read16, runVBlankDma, write16, runHBlankDma, read32)
+import Memory.Bus (Bus (lastBiosWord, ppuFlushHook, busScalars), ScalarSlot, slotBg2RefX, slotBg2RefY, slotBg3RefX, slotBg3RefY, readSlotI32, writeSlotI32, raiseIrqFlag, read16, runVBlankDma, write8Raw, write16, runHBlankDma, read32)
 import PPU.Render (RenderBuffers, renderScanlineRange)
 import Data.IORef (writeIORef)
 import Control.Monad (when)
@@ -28,7 +28,8 @@ deliverIrqs cpu bus = do
 
 beginScanline :: CPU -> Bus -> RenderBuffers -> SMV.IOVector Word32 -> Word16 -> IO ()
 beginScanline _cpu bus rbufs fb line = do
-    write16 bus 0x04000006 line
+    write8Raw bus 0x04000006 (fromIntegral line)
+    write8Raw bus 0x04000007 (fromIntegral (line `shiftR` 8))
 
     if line < 160
         then do
@@ -51,7 +52,8 @@ beginScanline _cpu bus rbufs fb line = do
         st2      = if vcountEq then setBit st1 2 else clearBit st1 2
         st3      = clearBit st2 1
 
-    write16 bus 0x04000004 st3
+    write8Raw bus 0x04000004 (fromIntegral st3)
+    write8Raw bus 0x04000005 (fromIntegral (st3 `shiftR` 8))
 
     when (line == 160) $ do
         r2x <- read32 bus 0x04000028
@@ -89,7 +91,9 @@ enterHBlank cpu bus rbufs fb line = do
         addRef slotBg3RefY pd3
 
     dispstatNow <- read16 bus 0x04000004
-    write16 bus 0x04000004 (setBit dispstatNow 1)
+    let stHb = setBit dispstatNow 1
+    write8Raw bus 0x04000004 (fromIntegral stHb)
+    write8Raw bus 0x04000005 (fromIntegral (stHb `shiftR` 8))
 
     when (line < 160) $
         runHBlankDma bus

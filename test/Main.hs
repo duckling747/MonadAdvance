@@ -302,6 +302,15 @@ main = do
     testRomMirrorsAndOamAffineMatrix2
     testHblankHdmaTableStreaming
     testMidScanlineAffineSplit
+    testAutoSaveFlushTrigger
+    testFlashEraseArmsAutoSave
+    testSoundMasterDisableClearsFifos
+    testHaltcntWithPendingIrqDoesNotDeadlock
+    testKeycntImmediateIrqOnWrite
+    testDmaCompletionIrqs
+    testDispstatReadOnlyStatusBits
+    testPpuBgCacheMosaicHashCollision
+    testDmaCntLowReadbackIsZero
 
     hasRomsDir <- doesDirectoryExist "test/roms"
     when hasRomsDir $ do
@@ -3415,3 +3424,178 @@ testMidScanlineAffineSplit = do
         putStrLn ("FAIL [Mid-scanline Affine Split]: expected left red & right blue, got rLeft=" <> show rLeft <> " bRight=" <> show bRight)
         exitFailure
     putStrLn "PASS: PPU Mode 2 mid-scanline affine reference split"
+
+
+testAutoSaveFlushTrigger :: IO ()
+testAutoSaveFlushTrigger = do
+    -- Verify writing to SRAM/Flash/EEPROM arms busScalars slot 12 (120 frames) for auto-flushing .sav to disk!
+    bus <- newBus dummyCart
+    assertEq "Initial auto-save countdown slot 12 == 0" 0 =<< readScalarInt (busScalars bus) 12
+    write8 bus 0x0E000000 0x42
+    armed <- readScalarInt (busScalars bus) 12
+    assertEq "SRAM write arms auto-save countdown slot 12 == 120" 120 armed
+    putStrLn "PASS: Save media writes arm 120-frame auto-flush countdown"
+
+
+testFlashEraseArmsAutoSave :: IO ()
+testFlashEraseArmsAutoSave = do
+    -- Verify Flash 4KB Sector Erase (0x30) and Chip Erase (0x10) arm auto-save countdown slot 12 == 120!
+    let fCart = dummyCart { saveType = SaveFlash128K }
+    bus <- newBus fCart
+    -- Sector erase sequence: 0x5555<-0xAA, 0x2AAA<-0x55, 0x5555<-0x80, 0x5555<-0xAA, 0x2AAA<-0x55, 0x0000<-0x30
+    write8 bus 0x0E005555 0xAA
+    write8 bus 0x0E002AAA 0x55
+    write8 bus 0x0E005555 0x80
+    write8 bus 0x0E005555 0xAA
+    write8 bus 0x0E002AAA 0x55
+    write8 bus 0x0E000000 0x30
+    assertEq "Flash sector erase arms auto-save slot 12 == 120" 120 =<< readScalarInt (busScalars bus) 12
+
+    writeScalarInt (busScalars bus) 12 0
+    -- Chip erase sequence: 0x5555<-0xAA, 0x2AAA<-0x55, 0x5555<-0x80, 0x5555<-0xAA, 0x2AAA<-0x55, 0x5555<-0x10
+    write8 bus 0x0E005555 0xAA
+    write8 bus 0x0E002AAA 0x55
+    write8 bus 0x0E005555 0x80
+    write8 bus 0x0E005555 0xAA
+    write8 bus 0x0E002AAA 0x55
+    write8 bus 0x0E005555 0x10
+    assertEq "Flash chip erase arms auto-save slot 12 == 120" 120 =<< readScalarInt (busScalars bus) 12
+    putStrLn "PASS: Flash sector and chip erase commands arm auto-save countdown"
+
+
+testSoundMasterDisableClearsFifos :: IO ()
+testSoundMasterDisableClearsFifos = do
+    -- Push samples into FIFO A & FIFO B, then clear SOUNDCNT_X bit 7 (0x04000084 = 0):
+    -- both FIFO counts and latches must reset to 0 so stale PCM samples don't pop on restart!
+    bus <- newBus dummyCart
+    write16 bus 0x04000084 0x0080 -- Master sound enable
+    write32 bus 0x040000A0 0x40404040
+    write32 bus 0x040000A4 0x7F7F7F7F
+    assertEq "FIFO A has 4 bytes before disable" 4 =<< readSlotInt bus slotFifoACount
+    assertEq "FIFO B has 4 bytes before disable" 4 =<< readSlotInt bus slotFifoBCount
+
+    write16 bus 0x04000084 0x0000 -- Master sound disable
+    assertEq "SOUNDCNT_X off resets FIFO A count to 0" 0 =<< readSlotInt bus slotFifoACount
+    assertEq "SOUNDCNT_X off resets FIFO B count to 0" 0 =<< readSlotInt bus slotFifoBCount
+    putStrLn "PASS: SOUNDCNT_X master disable flushes DirectSound FIFO A & B buffers"
+
+
+testHaltcntWithPendingIrqDoesNotDeadlock :: IO ()
+testHaltcntWithPendingIrqDoesNotDeadlock = do
+    -- If (IE & IF) /= 0 is ALREADY pending when the game writes HALTCNT (0x04000301),
+    -- the GBA CPU must not deadlock in halt even when IME=0!
+    bus <- newBus dummyCart
+    write16 bus 0x04000208 0      -- IME = 0 (masked at CPU/IME level, yet hardware Halt still wakes on IE & IF!)
+    write16 bus 0x04000200 0x0001 -- IE = VBlank (bit 0)
+    raiseIrqFlag bus 0            -- IF bit 0 is now ALREADY set before HALTCNT write!
+
+    write8 bus 0x04000301 0x00    -- Write HALTCNT -> must immediately wake because (IE & IF) /= 0!
+    isH <- readIORef (halted bus)
+    assertEq "HALTCNT write with (IE & IF) /= 0 already pending does not deadlock" False isH
+    putStrLn "PASS: HALTCNT write with pre-pending (IE & IF) avoids halt deadlock"
+
+
+testKeycntImmediateIrqOnWrite :: IO ()
+testKeycntImmediateIrqOnWrite = do
+    -- Hold A+B+Start+Select (0x03F0 in KEYINPUT = 0x04000130), then write KEYCNT (0x04000132)
+    -- with IRQ Enable (bit 14) + AND-mode (bit 15) + A+B+Start+Select mask (0xC00F):
+    -- Keypad IRQ (IF bit 12 = 0x1000) must fire immediately on KEYCNT write!
+    bus <- newBus dummyCart
+    MV.write (ioRegs bus) 0x130 0xF0 -- bits 0..3 low (A, B, Select, Start pressed)
+    MV.write (ioRegs bus) 0x131 0x03
+
+    write16 bus 0x04000132 0xC00F    -- Enable Keypad IRQ + AND mode + A+B+Select+Start
+    ifFlags <- read16 bus 0x04000202
+    assertEq "Writing KEYCNT while matching buttons are already held fires IF bit 12 (0x1000)" 0x1000 (ifFlags .&. 0x1000)
+    putStrLn "PASS: KEYCNT immediate Keypad IRQ evaluation when buttons are pre-held"
+
+
+testDmaCompletionIrqs :: IO ()
+testDmaCompletionIrqs = do
+    -- Verify DMA0..DMA3 with bit 14 (IRQ Enable = 0x4000) raise IF bits 8..11 upon transfer completion!
+    bus <- newBus dummyCart
+    write32 bus 0x02000000 0x12345678
+
+    -- DMA0 with Enable (0x8000) | IRQ Enable (0x4000) | 32-bit (0x0400) = 0xC400 -> IF bit 8 (0x0100)
+    write32 bus 0x040000B0 0x02000000
+    write32 bus 0x040000B4 0x03000000
+    write16 bus 0x040000B8 1
+    write16 bus 0x040000BA 0xC400
+    if0 <- read16 bus 0x04000202
+    assertEq "DMA0 completion with IRQ bit raises IF bit 8 (0x0100)" 0x0100 (if0 .&. 0x0100)
+
+    -- DMA3 with Enable (0x8000) | IRQ Enable (0x4000) | 32-bit (0x0400) = 0xC400 -> IF bit 11 (0x0800)
+    write32 bus 0x040000D4 0x02000000
+    write32 bus 0x040000D8 0x03000004
+    write16 bus 0x040000DC 1
+    write16 bus 0x040000DE 0xC400
+    if3 <- read16 bus 0x04000202
+    assertEq "DMA3 completion with IRQ bit raises IF bit 11 (0x0800)" 0x0800 (if3 .&. 0x0800)
+    putStrLn "PASS: DMA0..DMA3 completion IRQ signaling (IF bits 8..11)"
+
+
+testDispstatReadOnlyStatusBits :: IO ()
+testDispstatReadOnlyStatusBits = do
+    -- Bits 0..2 of DISPSTAT (0x04000004) are read-only hardware status flags (VBlank, HBlank, VCount).
+    -- Writing 0x0008 (VBlank IRQ enable) during VBlank (line 160) must NOT clear bit 0 (VBlank active)!
+    bus <- newBus dummyCart
+    cpu <- newCPU dummyCart
+    rbufs <- newRenderBuffers
+    fb <- SMV.replicate (240 * 160) 0
+
+    beginScanline cpu bus rbufs fb 160 -- enters VBlank -> DISPSTAT bit 0 == 1
+    dsBefore <- read16 bus 0x04000004
+    assertEq "DISPSTAT bit 0 set on line 160" 1 (dsBefore .&. 1)
+
+    write16 bus 0x04000004 0x2808 -- enable VBlank IRQ (bit 3) + VCount IRQ (bit 5) + LYC=40
+    dsAfter <- read16 bus 0x04000004
+    assertEq "DISPSTAT write preserved read-only VBlank flag (bit 0 == 1)" 1 (dsAfter .&. 1)
+    assertEq "DISPSTAT write updated writable IRQ/LYC bits (0x2808)" 0x2808 (dsAfter .&. 0xFFF8)
+    putStrLn "PASS: DISPSTAT read-only status bits (0..2) preserved across writes"
+
+
+testPpuBgCacheMosaicHashCollision :: IO ()
+testPpuBgCacheMosaicHashCollision = do
+    -- Verify changing MOSAIC (0x0400004C) invalidates rbBgLineSig cache even when BG0CNT low bits are non-zero!
+    bus <- newBus dummyCart
+    rbufs <- newRenderBuffers
+    fb <- SMV.replicate (240 * 160) 0
+
+    write16 bus 0x04000000 0x0100 -- Mode 0 + BG0
+    write16 bus 0x04000008 0x0043 -- BG0CNT: prio = 3 (bits 1:0 = 3), mosaic = 1 (bit 6)
+    write16 bus 0x05000002 0x001F -- pal 1 = red
+    write16 bus 0x05000004 0x7C00 -- pal 2 = blue
+    write16 bus 0x06000020 0x0021 -- Tile 1 row 0: px0 = red, px1 = blue
+    write16 bus 0x06000000 0x0001 -- Map (0,0) -> Tile 1
+
+    -- Render 1: MOSAIC = 0x0000 (1x1 -> px0=red, px1=blue)
+    write16 bus 0x0400004C 0x0000
+    renderScanline bus rbufs fb 0
+    px1Before <- SMV.unsafeRead fb 1
+
+    -- Render 2: MOSAIC = 0x000C (13x1 -> bits 3:2 = 3 collide with BG0CNT bits 1:0 = 3 in old sig hash!)
+    write16 bus 0x0400004C 0x000C
+    renderScanline bus rbufs fb 0
+    px0After <- SMV.unsafeRead fb 0
+    px1After <- SMV.unsafeRead fb 1
+
+    when (px1Before == px1After) $ do
+        putStrLn "FAIL [PPU BG Cache Hash Collision]: MOSAIC change did not invalidate cached scanline"
+        exitFailure
+    assertEq "Mosaic 13x1 stretches px0 onto px1 after cache invalidation" px0After px1After
+    putStrLn "PASS: PPU BG scanline cache hash collision-free across MOSAIC & BGCNT updates"
+
+
+testDmaCntLowReadbackIsZero :: IO ()
+testDmaCntLowReadbackIsZero = do
+    -- On GBA hardware, DMA0CNT_L..DMA3CNT_L (0xB8, 0xC4, 0xD0, 0xDC) are write-only and read back as 0x0000!
+    bus <- newBus dummyCart
+    write32 bus 0x02000000 0xAABBCCDD
+    write32 bus 0x040000D4 0x02000000
+    write32 bus 0x040000D8 0x03000000
+    write16 bus 0x040000DC 4
+    write16 bus 0x040000DE 0x8400
+
+    cntLow <- read16 bus 0x040000DC
+    assertEq "DMA3CNT_L (0x040000DC) is write-only and reads back as 0x0000" 0 cntLow
+    putStrLn "PASS: DMA0CNT_L..DMA3CNT_L write-only registers read back as 0x0000"

@@ -285,6 +285,7 @@ main = do
     testAudioNoiseClockDivisors
     testAudioM4aVSyncToggle
     testAudioM4aMultiChannelClip
+    testBitmapModeVramMirror
 
     hasRomsDir <- doesDirectoryExist "test/roms"
     when hasRomsDir $ do
@@ -2642,3 +2643,35 @@ testAudioM4aMultiChannelClip = do
                 checkBounds (i + 1)
     checkBounds 0
     putStrLn "PASS: Audio M4A 8-channel simultaneous max-volume saturation clamping"
+
+testBitmapModeVramMirror :: IO ()
+testBitmapModeVramMirror = do
+    bus <- newBus dummyCart
+    -- Mode 0 (tiled): 0x06018000..0x0601FFFF mirrors 0x06010000..0x06017FFF
+    write16 bus 0x04000000 0x0000
+    write32 bus 0x06010000 0x11223344
+    m0Mirror32 <- read32 bus 0x06018000
+    assertEq "Mode 0 mirrors 0x06018000 -> 0x06010000" 0x11223344 m0Mirror32
+    write16 bus 0x06018004 0xABCD
+    m0WriteBack <- read16 bus 0x06018004
+    assertEq "Mode 0 write to 0x06018004 updates 0x06010004" 0xABCD m0WriteBack
+
+    -- Mode 3 (bitmap): 0x06018000..0x0601BFFF is unmapped (reads 0, ignores writes)
+    write16 bus 0x04000000 0x0403
+    m3Unmapped32 <- read32 bus 0x06018000
+    assertEq "Mode 3 unmapped 0x06018000 reads 0" 0 m3Unmapped32
+    m3Unmapped16 <- read16 bus 0x0601BFFE
+    assertEq "Mode 3 unmapped 0x0601BFFE reads 0" 0 m3Unmapped16
+    write32 bus 0x06018000 0xDEADBEEF
+    m3AfterWrite <- read32 bus 0x06010000
+    assertEq "Mode 3 write to 0x06018000 does not clobber 0x06010000" 0x11223344 m3AfterWrite
+
+    -- Mode 4 & Mode 5: 0x0601C000..0x0601FFFF still mirrors OBJ VRAM 0x06014000..0x06017FFF
+    write16 bus 0x04000000 0x0404
+    write32 bus 0x0601C000 0x55667788
+    m4ObjMirror <- read32 bus 0x06014000
+    assertEq "Mode 4 mirrors 0x0601C000 -> 0x06014000" 0x55667788 m4ObjMirror
+    write16 bus 0x04000000 0x0405
+    m5Unmapped8 <- read8 bus 0x06019000
+    assertEq "Mode 5 unmapped 0x06019000 byte reads 0" 0 m5Unmapped8
+    putStrLn "PASS: VRAM Mode 0-2 vs Mode 3-5 bitmap mirror isolation"

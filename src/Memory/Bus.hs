@@ -49,7 +49,7 @@ import Data.Primitive.ByteArray (sizeofByteArray)
 import Data.Vector.Unboxed.Mutable (IOVector)
 import Data.Vector.Storable.Mutable qualified as SMV
 import Data.Vector.Unboxed.Mutable qualified as MV
-import Control.Monad (when)
+import Control.Monad (unless, when)
 
 
 data Bus = Bus
@@ -382,6 +382,16 @@ vramOffset addr =
     let off = fromIntegral (addr .&. 0x1FFFF)
     in if off >= 0x18000 then off - 0x8000 else off
 
+{-# INLINE isUnmappedBitmapVramMirror #-}
+isUnmappedBitmapVramMirror :: MV.IOVector Word8 -> Word32 -> IO Bool
+isUnmappedBitmapVramMirror ioRegs addr = do
+    let off = addr .&. 0x1FFFF
+    if off >= 0x18000 && off < 0x1C000
+        then do
+            dcLo <- MV.unsafeRead ioRegs 0x00
+            pure ((dcLo .&. 0x7) >= 3)
+        else pure False
+
 resetRam :: Bus -> Word8 -> IO ()
 resetRam Bus{..} flags = do
     if testBit flags 0 then MV.set ewram 0 else pure ()
@@ -463,7 +473,7 @@ read8 Bus{..} addr = case addr `shiftR` 24 of
                     then MV.read ioRegs (fromIntegral off)
                     else pure 0
     0x05 -> MV.unsafeRead palette (fromIntegral (addr .&. 0x3FF))
-    0x06 -> MV.unsafeRead vram    (vramOffset addr)
+    0x06 -> do { u <- isUnmappedBitmapVramMirror ioRegs addr; if u then pure 0 else MV.unsafeRead vram (vramOffset addr) }
     0x07 -> MV.unsafeRead oam     (fromIntegral (addr .&. 0x3FF))
     r | r >= 0x08 && r <= 0x0D ->
         if cartSaveType == SaveEEPROM && r == 0x0D && (sizeofByteArray rom <= 0x01000000 || (addr .&. 0x01FFFF00) == 0x01FFFF00)
@@ -532,7 +542,7 @@ read16 bus@Bus{..} addr =
                         b1 <- fromIntegral <$> read8 bus (aligned + 1)
                         pure (b0 .|. (b1 `shiftL` 8))
         0x05 -> rdByteArr16 palette (fromIntegral (aligned .&. 0x3FE))
-        0x06 -> rdByteArr16 vram  (vramOffset aligned)
+        0x06 -> do { u <- isUnmappedBitmapVramMirror ioRegs aligned; if u then pure 0 else rdByteArr16 vram (vramOffset aligned) }
         0x07 -> rdByteArr16 oam   (fromIntegral (aligned .&. 0x3FE))
         r | r >= 0x08 && r <= 0x0D
             && cartSaveType == SaveEEPROM
@@ -572,7 +582,7 @@ read32 bus@Bus{..} addr =
             pure (b .|. (b `shiftL` 8) .|. (b `shiftL` 16) .|. (b `shiftL` 24))
         0x02 -> rdByteArr32 ewram (fromIntegral (aligned .&. 0x3FFFF))
         0x03 -> rdByteArr32 iwram (fromIntegral (aligned .&. 0x7FFF))
-        0x06 -> rdByteArr32 vram  (vramOffset aligned)
+        0x06 -> do { u <- isUnmappedBitmapVramMirror ioRegs aligned; if u then pure 0 else rdByteArr32 vram (vramOffset aligned) }
         r | r >= 0x08 && r <= 0x0D
             && not (cartSaveType == SaveEEPROM && r == 0x0D && (sizeofByteArray rom <= 0x01000000 || (aligned .&. 0x01FFFF00) == 0x01FFFF00)) ->
                 let off = fromIntegral (aligned .&. 0x01FFFFFF)
@@ -841,15 +851,17 @@ write8 bus@Bus{..} addr val = case addr `shiftR` 24 of
         MV.unsafeWrite palette off val
         MV.unsafeWrite palette (off + 1) val
     0x06 -> do
-        dcLo <- MV.unsafeRead ioRegs 0x00
-        let bgMode   = dcLo .&. 0x7
-            objStart = if bgMode >= 3 then 0x14000 else 0x10000
-            off      = vramOffset (addr .&. complement 1)
-        when (off < objStart) $ do
-            flushPpuMidScanline bus
-            bumpBgGen busScalars
-            MV.unsafeWrite vram off val
-            MV.unsafeWrite vram (off + 1) val
+        u <- isUnmappedBitmapVramMirror ioRegs addr
+        unless u $ do
+            dcLo <- MV.unsafeRead ioRegs 0x00
+            let bgMode   = dcLo .&. 0x7
+                objStart = if bgMode >= 3 then 0x14000 else 0x10000
+                off      = vramOffset (addr .&. complement 1)
+            when (off < objStart) $ do
+                flushPpuMidScanline bus
+                bumpBgGen busScalars
+                MV.unsafeWrite vram off val
+                MV.unsafeWrite vram (off + 1) val
     0x07 -> pure ()
     r | r == 0x0E || r == 0x0F ->
         case cartSaveType of
@@ -892,7 +904,7 @@ write16 bus@Bus{..} addr val =
         0x02 -> wrByteArr16 ewram (fromIntegral (aligned .&. 0x3FFFF)) val
         0x03 -> wrByteArr16 iwram (fromIntegral (aligned .&. 0x7FFF)) val >> modifyIwramGen busScalars
         0x05 -> flushPpuMidScanline bus >> bumpBgGen busScalars >> wrByteArr16 palette (fromIntegral (aligned .&. 0x3FE)) val
-        0x06 -> flushPpuMidScanline bus >> bumpBgGen busScalars >> wrByteArr16 vram (vramOffset aligned) val
+        0x06 -> do { u <- isUnmappedBitmapVramMirror ioRegs aligned; unless u $ flushPpuMidScanline bus >> bumpBgGen busScalars >> wrByteArr16 vram (vramOffset aligned) val }
         0x07 -> flushPpuMidScanline bus >> wrByteArr16 oam (fromIntegral (aligned .&. 0x3FE)) val
         r | r >= 0x08 && r <= 0x0D
             && (aligned == 0x080000C4 || aligned == 0x080000C6 || aligned == 0x080000C8) ->
@@ -982,7 +994,7 @@ write32 bus@Bus{..} addr val =
         0x02 -> wrByteArr32 ewram (fromIntegral (aligned .&. 0x3FFFF)) val
         0x03 -> wrByteArr32 iwram (fromIntegral (aligned .&. 0x7FFF)) val >> modifyIwramGen busScalars
         0x05 -> flushPpuMidScanline bus >> bumpBgGen busScalars >> wrByteArr32 palette (fromIntegral (aligned .&. 0x3FC)) val
-        0x06 -> flushPpuMidScanline bus >> bumpBgGen busScalars >> wrByteArr32 vram (vramOffset aligned) val
+        0x06 -> do { u <- isUnmappedBitmapVramMirror ioRegs aligned; unless u $ flushPpuMidScanline bus >> bumpBgGen busScalars >> wrByteArr32 vram (vramOffset aligned) val }
         0x07 -> flushPpuMidScanline bus >> wrByteArr32 oam (fromIntegral (aligned .&. 0x3FC)) val
         _ -> case aligned of
             0x040000A0 -> pushWord fifoABuf slotFifoATail slotFifoACount

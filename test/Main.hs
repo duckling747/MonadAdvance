@@ -300,6 +300,8 @@ main = do
     testMode7PerspectiveScanlineSplit
     testArmLdmSpsrReturnToThumb
     testRomMirrorsAndOamAffineMatrix2
+    testHblankHdmaTableStreaming
+    testMidScanlineAffineSplit
 
     hasRomsDir <- doesDirectoryExist "test/roms"
     when hasRomsDir $ do
@@ -3348,3 +3350,68 @@ testRomMirrorsAndOamAffineMatrix2 = do
         putStrLn "FAIL [OAM Affine Matrix #2]: screen x=6 did not advance to texel 5"
         exitFailure
     putStrLn "PASS: ROM WS0/WS1/WS2 mirroring and OAM Affine Matrix #2 indexing"
+
+
+testHblankHdmaTableStreaming :: IO ()
+testHblankHdmaTableStreaming = do
+    -- Stream a 4-halfword HDMA table from EWRAM (0x02003000) into BG0HOFS (0x04000010)
+    -- across 4 HBlanks using DMA3 (HBlank timing=2, Repeat=1, srcAdj=0 Inc, dstAdj=3 Inc+Reload)
+    bus <- newBus dummyCart
+    cpu <- newCPU dummyCart
+    rbufs <- newRenderBuffers
+    fb <- SMV.replicate (240 * 160) 0
+
+    write16 bus 0x02003000 10
+    write16 bus 0x02003002 20
+    write16 bus 0x02003004 30
+    write16 bus 0x02003006 40
+
+    write32 bus 0x040000D4 0x02003000 -- SAD = table
+    write32 bus 0x040000D8 0x04000010 -- DAD = BG0HOFS
+    write16 bus 0x040000DC 1          -- 1 halfword per HBlank
+    write16 bus 0x040000DE 0xA260     -- Enable(15) | HBlank(13) | 16-bit(0) | Repeat(9) | dstReload(6:5=3)
+
+    forM_ [(0, 10), (1, 20), (2, 30), (3, 40)] $ \(ln, expected) -> do
+        beginScanline cpu bus rbufs fb ln
+        enterHBlank cpu bus rbufs fb ln
+        actual <- read16 bus 0x04000010
+        assertEq ("HDMA scanline " <> show ln <> " BG0HOFS") expected actual
+    putStrLn "PASS: Multi-scanline HBlank HDMA table streaming (src=Inc, dst=Reload, Repeat)"
+
+testMidScanlineAffineSplit :: IO ()
+testMidScanlineAffineSplit = do
+    -- Mode 2 affine split mid-scanline at dot 120: left half (x=10) red, right half (x=130) blue!
+    bus <- newBus dummyCart
+    cpu <- newCPU dummyCart
+    rbufs <- newRenderBuffers
+    fb <- SMV.replicate (240 * 160) 0
+
+    write16 bus 0x04000000 0x0402 -- Mode 2 + BG2
+    write16 bus 0x0400000C 0x0000 -- 128x128
+    write16 bus 0x05000002 0x001F -- pal 1 = red
+    write16 bus 0x05000004 0x7C00 -- pal 2 = blue
+    write16 bus 0x06000000 0x0201 -- map (0,0)=tile 1 (red), (1,0)=tile 2 (blue)
+    forM_ [0 .. 31 :: Word32] $ \i -> do
+        write16 bus (0x06000040 + i * 2) 0x0101
+        write16 bus (0x06000080 + i * 2) 0x0202
+
+    write16 bus 0x04000020 0x0000 -- PA = 0 (horizontal hold so every x samples startX!)
+    write16 bus 0x04000022 0x0000
+    write16 bus 0x04000024 0x0000
+    write16 bus 0x04000026 0x0000
+    write32 bus 0x04000028 0x00000000 -- startX = 0.0 (tile 1 = red)
+    write32 bus 0x0400002C 0x00000000
+
+    beginScanline cpu bus rbufs fb 0
+    writeScalarInt (busScalars bus) 13 480 -- dot 120 (mid-scanline)
+    write32 bus 0x04000028 0x00000800     -- switch startX = +8.0 (tile 2 = blue) at dot 120!
+    enterHBlank cpu bus rbufs fb 0
+
+    pxLeft  <- SMV.unsafeRead fb 10
+    pxRight <- SMV.unsafeRead fb 130
+    let rLeft  = (pxLeft `shiftR` 16) .&. 0xFF
+        bRight = pxRight .&. 0xFF
+    when (rLeft < 200 || bRight < 200) $ do
+        putStrLn ("FAIL [Mid-scanline Affine Split]: expected left red & right blue, got rLeft=" <> show rLeft <> " bRight=" <> show bRight)
+        exitFailure
+    putStrLn "PASS: PPU Mode 2 mid-scanline affine reference split"

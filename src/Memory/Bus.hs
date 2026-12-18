@@ -728,8 +728,8 @@ write8 bus@Bus{..} addr val = case addr `shiftR` 24 of
             MV.write ioRegs 0xC7 val
             let rising = not (testBit old 7) && testBit val 7
                 isFifo = testBit val 7 && ((val `shiftR` 4) .&. 3) == 3
-            when (rising && isFifo) $ do
-                read32 bus 0x040000BC >>= writeSlotW32 bus slotDma1Src
+            when isFifo $ do
+                when rising $ read32 bus 0x040000BC >>= writeSlotW32 bus slotDma1Src
                 serviceFifoDrq bus 1
             when rising $ runDmaIfTriggered bus 1
         off | off >= 0xC8 && off <= 0xCB -> do
@@ -741,8 +741,8 @@ write8 bus@Bus{..} addr val = case addr `shiftR` 24 of
             MV.write ioRegs 0xD3 val
             let rising = not (testBit old 7) && testBit val 7
                 isFifo = testBit val 7 && ((val `shiftR` 4) .&. 3) == 3
-            when (rising && isFifo) $ do
-                read32 bus 0x040000C8 >>= writeSlotW32 bus slotDma2Src
+            when isFifo $ do
+                when rising $ read32 bus 0x040000C8 >>= writeSlotW32 bus slotDma2Src
                 serviceFifoDrq bus 2
             when rising $ runDmaIfTriggered bus 2
         0xDF -> do
@@ -834,7 +834,7 @@ write8 bus@Bus{..} addr val = case addr `shiftR` 24 of
 
         0x04 -> do
             cur <- MV.read ioRegs 0x04
-            MV.write ioRegs 0x04 ((cur .&. 0x07) .|. (val .&. 0xF8))
+            MV.write ioRegs 0x04 ((cur .&. 0x07) .|. (val .&. 0x78))
 
         0x06 -> pure ()
 
@@ -1292,7 +1292,7 @@ runFifoDma bus ch expectedDst
         let enabled = testBit ctrl 15
             timing  = (ctrl `shiftR` 12) .&. 3
 
-        when (enabled && timing == 3 && expectedDst == fifoDst && dst == fifoDst) $ do
+        when (enabled && timing == 3 && expectedDst == fifoDst && (dst .&. complement 3) == fifoDst) $ do
             src <- readSlotW32 bus srcSlot
             let region = src `shiftR` 24
                 validSrc = region == 0x02 || region == 0x03
@@ -1304,20 +1304,10 @@ runFifoDma bus ch expectedDst
                 v1 <- read32 bus (src + 4)
                 v2 <- read32 bus (src + 8)
                 v3 <- read32 bus (src + 12)
-                let isGbaPtr w = let r = w `shiftR` 24
-                                 in (r == 0x03 || r == 0x08 || r == 0x09) && (testBit w 0 || (w .&. 3) == 0)
-                    isPtrBlock = region == 0x03 && isGbaPtr v0 && isGbaPtr v1 && isGbaPtr v2 && isGbaPtr v3
-                if isPtrBlock
-                    then do
-                        write32 bus fifoDst 0
-                        write32 bus fifoDst 0
-                        write32 bus fifoDst 0
-                        write32 bus fifoDst 0
-                    else do
-                        write32 bus fifoDst v0
-                        write32 bus fifoDst v1
-                        write32 bus fifoDst v2
-                        write32 bus fifoDst v3
+                write32 bus fifoDst v0
+                write32 bus fifoDst v1
+                write32 bus fifoDst v2
+                write32 bus fifoDst v3
                 let srcAdj = (ctrl `shiftR` 7) .&. 3
                     nextSrc = case srcAdj of
                         1 -> src - 16

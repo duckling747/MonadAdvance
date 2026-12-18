@@ -165,9 +165,9 @@ readRegPipeline cpu pc thumb idx
     | otherwise = getReg cpu idx
 
 {-# INLINE readRegStore #-}
-readRegStore :: CPU -> Word32 -> Int -> IO Word32
-readRegStore cpu pc idx
-    | idx == 15 = pure (pc + 12)
+readRegStore :: CPU -> Word32 -> Bool -> Int -> IO Word32
+readRegStore cpu pc thumb idx
+    | idx == 15 = pure (pc + if thumb then 6 else 12)
     | otherwise = getReg cpu idx
 
 switchMode :: CPU -> CpuMode -> CpuMode -> IO ()
@@ -898,8 +898,8 @@ executeInstruction cpu bus pc flags thumb instruction =
             let mode    = parseMode flags
                 idx     = bankIndex mode
                 effMask = if mode == ModeUser then mask .&. 0xF0000000 else mask
-            if useSPSR && idx /= 0
-                then do
+            if useSPSR
+                then when (idx /= 0) $ do
                     old <- MV.unsafeRead (spsr cpu) idx
                     MV.unsafeWrite (spsr cpu) idx
                         ((old .&. complement effMask) .|. (value .&. effMask))
@@ -1077,7 +1077,7 @@ executeLoadStore cpu bus pc flags thumb load transferWidth baseReg dest
                   else setReg cpu dest value
 
           else do
-              value <- readRegStore cpu pc dest
+              value <- readRegStore cpu pc thumb dest
               case transferWidth of
                   Byte -> write8 bus address (fromIntegral value)
                   Halfword -> write16 bus address (fromIntegral value)
@@ -1115,7 +1115,7 @@ executeBlockTransfer cpu bus pc thumb load baseReg regList mode writeBack sBit =
             | r >= 8 && r <= 12 && curMode == ModeFIQ = MV.unsafeRead (bankUsr cpu) (r - 8)
             | r == 13 && curMode /= ModeUser && curMode /= ModeSYS = MV.unsafeRead (bankUsr cpu) 5
             | r == 14 && curMode /= ModeUser && curMode /= ModeSYS = MV.unsafeRead (bankUsr cpu) 6
-            | otherwise = readRegStore cpu pc r
+            | otherwise = readRegStore cpu pc thumb r
 
         writeUserBanked r val
             | r >= 8 && r <= 12 && curMode == ModeFIQ = MV.unsafeWrite (bankUsr cpu) (r - 8) val
@@ -1170,7 +1170,7 @@ executeBlockTransfer cpu bus pc thumb load baseReg regList mode writeBack sBit =
                              then pure finalBase
                              else if useUserBank
                                 then readUserBanked reg
-                                else readRegStore cpu pc reg
+                                else readRegStore cpu pc thumb reg
                     write32 bus address value
             transfer (address + 4) (remMask .&. (remMask - 1))
 

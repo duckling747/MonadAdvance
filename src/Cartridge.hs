@@ -73,7 +73,7 @@ saveTypeOverrides =
     , ("ACTE", SaveSRAM),      ("ACTP", SaveSRAM),      ("ACTJ", SaveSRAM)      -- Castlevania: Circle of the Moon
     , ("ACBE", SaveSRAM),      ("ACBP", SaveSRAM),      ("ACBJ", SaveSRAM)      -- Castlevania: Harmony of Dissonance
     , ("AZWE", SaveSRAM),      ("AZWP", SaveSRAM),      ("AZWJ", SaveSRAM)      -- WarioWare, Inc.
-    , ("B8KE", SaveSRAM),      ("B8KP", SaveSRAM),      ("B8KJ", SaveSRAM)      -- Kingdom Hearts: Chain of Memories
+    , ("B8CE", SaveSRAM), ("B8KE", SaveSRAM),      ("B8KP", SaveSRAM),      ("B8KJ", SaveSRAM)      -- Kingdom Hearts: Chain of Memories
     , ("A3UJ", SaveSRAM)                                                        -- Mother 3
     , ("V49E", SaveSRAM),      ("V49P", SaveSRAM),      ("V49J", SaveSRAM)      -- Drill Dozer
     -- EEPROM (512B / 8KB)

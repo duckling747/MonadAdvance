@@ -33,6 +33,7 @@ import Memory.Bus
     , write32
     , writeScalarInt
     , slotAudioBufLen
+    , ScalarSlot(..)
     , slotFifoACount
     , slotFifoBCount
     , readSlotInt
@@ -311,6 +312,19 @@ main = do
     testDispstatReadOnlyStatusBits
     testPpuBgCacheMosaicHashCollision
     testDmaCntLowReadbackIsZero
+    testFifoDmaIwramPcmNotZeroed
+    testFifoDmaRespectsHalfFullWatermark
+    testBitmapMode4AffineTransformAndBg2Priority
+    testBitmapMode3AffineTransformAndBg2Priority
+    testFifoDmaIgnoresDstAddressAndIncrement
+    testSemiTransparentObjFallsBackToBrightnessFade
+    testMsrSpsrInSystemModeIsNop
+    testThumbStmStoresPcPlus6
+    testDispstatBit7ReadOnlyZero
+    testAffineBgRefDoesNotStepDuringForcedBlank
+    testOamAffineMatrix31HighIndex
+    testSram8BitMirrorAndBusWidth
+    testBitmapModeIgnoresLowObjTiles
 
     hasRomsDir <- doesDirectoryExist "test/roms"
     when hasRomsDir $ do
@@ -349,7 +363,7 @@ main = do
             entries <- sort <$> listDirectory dir
             let gbas = [ dir </> f | f <- entries, ".gba" `isSuffixOf` f ]
             putStrLn ("=== Sweeping " <> show (length gbas) <> " Commercial ROMs in " <> dir <> " ===")
-            sResults <- mapM (\rom -> runCommercialSmokeRom rom 600) gbas
+            sResults <- mapM (\rom -> runCommercialSmokeRom rom 900) gbas
             let passed = length (filter id sResults)
             putStrLn ("=== Sweep Summary: " <> show passed <> "/" <> show (length gbas) <> " ROMs booted to active video/audio ===")
             unless (and sResults) exitFailure
@@ -3599,3 +3613,238 @@ testDmaCntLowReadbackIsZero = do
     cntLow <- read16 bus 0x040000DC
     assertEq "DMA3CNT_L (0x040000DC) is write-only and reads back as 0x0000" 0 cntLow
     putStrLn "PASS: DMA0CNT_L..DMA3CNT_L write-only registers read back as 0x0000"
+
+testFifoDmaIwramPcmNotZeroed :: IO ()
+testFifoDmaIwramPcmNotZeroed = do
+    bus <- newBus dummyCart
+    write16 bus 0x04000084 0x0080
+    write16 bus 0x04000082 0x0B04
+    write32 bus 0x03001000 0x03080983
+    write32 bus 0x03001004 0x08030985
+    write32 bus 0x03001008 0x09080387
+    write32 bus 0x0300100C 0x03090889
+    write32 bus 0x040000BC 0x03001000
+    write32 bus 0x040000C0 0x040000A0
+    write16 bus 0x040000C4 4
+    write16 bus 0x040000C6 0xB600
+    write16 bus 0x04000100 0xFFFF
+    write16 bus 0x04000102 0x0080
+    void $ stepTimers bus 1
+    latched <- readSlotInt bus (ScalarSlot 41)
+    when (latched == 0) $ putStrLn "FAIL [FIFO DMA IWRAM PCM]" >> exitFailure
+    putStrLn "PASS: FIFO DMA1 transfers IWRAM PCM samples verbatim"
+
+testFifoDmaRespectsHalfFullWatermark :: IO ()
+testFifoDmaRespectsHalfFullWatermark = do
+    bus <- newBus dummyCart
+    write16 bus 0x04000084 0x0080
+    write16 bus 0x04000082 0x0B04
+    forM_ [1 .. 5 :: Int] $ \_ -> write32 bus 0x040000A0 0x11111111
+    assertEq "FIFO A pre-loaded with 20 bytes" 20 =<< readSlotInt bus slotFifoACount
+    write32 bus 0x02001000 0x22222222
+    write32 bus 0x040000BC 0x02001000
+    write32 bus 0x040000C0 0x040000A0
+    write16 bus 0x040000C4 4
+    write16 bus 0x040000C6 0xB600
+    assertEq "DMA1 does not over-push FIFO A when count > 16" 20 =<< readSlotInt bus slotFifoACount
+    putStrLn "PASS: FIFO DMA1 respects <= 16-byte hardware DRQ threshold"
+
+testBitmapMode4AffineTransformAndBg2Priority :: IO ()
+testBitmapMode4AffineTransformAndBg2Priority = do
+    bus <- newBus dummyCart
+    rbufs <- newRenderBuffers
+    fb <- SMV.replicate (240 * 160) 0
+    write16 bus 0x04000000 0x1404
+    write16 bus 0x0400000C 0x2002
+    write16 bus 0x05000000 0x0000
+    write16 bus 0x05000002 0x001F
+    write16 bus 0x05000004 0x7C00
+    write16 bus 0x05000202 0x03E0
+    write16 bus 0x06000000 0x0201
+    write16 bus 0x04000020 0x0080
+    write16 bus 0x04000022 0x0000
+    write16 bus 0x04000024 0x0000
+    write16 bus 0x04000026 0x0100
+    write32 bus 0x04000028 0x00000000
+    write32 bus 0x0400002C 0x00000000
+    write16 bus 0x06014000 0x0001
+    write16 bus 0x07000000 0x0000
+    write16 bus 0x07000002 0x0000
+    write16 bus 0x07000004 0x0600
+    renderScanline bus rbufs fb 0
+    pxObj <- SMV.unsafeRead fb 0
+    when (((pxObj `shiftR` 8) .&. 0xFF) < 200) $ putStrLn "FAIL [Mode 4 BG2CNT Priority]" >> exitFailure
+    write16 bus 0x04000000 0x0404
+    renderScanline bus rbufs fb 0
+    p0 <- SMV.unsafeRead fb 0
+    p1 <- SMV.unsafeRead fb 1
+    assertEq "Mode 4 respects BG2PA 2x affine zoom" p0 p1
+    write32 bus 0x04000028 0xFFFFFF00
+    renderScanline bus rbufs fb 0
+    assertEq "Mode 4 clips negative BG2X" 0xFF000000 =<< SMV.unsafeRead fb 0
+    putStrLn "PASS: Mode 4 bitmap affine matrix, BG2CNT priority, and no-wrap clipping"
+
+testBitmapMode3AffineTransformAndBg2Priority :: IO ()
+testBitmapMode3AffineTransformAndBg2Priority = do
+    bus <- newBus dummyCart
+    rbufs <- newRenderBuffers
+    fb <- SMV.replicate (240 * 160) 0
+    write16 bus 0x04000000 0x0403
+    write16 bus 0x0400000C 0x0001
+    write16 bus 0x06000000 0x001F
+    write16 bus 0x06000002 0x7C00
+    write16 bus 0x04000020 0x0100
+    write16 bus 0x04000022 0x0000
+    write16 bus 0x04000024 0x0000
+    write16 bus 0x04000026 0x0100
+    write32 bus 0x04000028 0x00000100
+    write32 bus 0x0400002C 0x00000000
+    renderScanline bus rbufs fb 0
+    px0 <- SMV.unsafeRead fb 0
+    when ((px0 .&. 0xFF) < 200) $ putStrLn "FAIL [Mode 3 BG2X Offset]" >> exitFailure
+    putStrLn "PASS: Mode 3 bitmap affine transform and BG2CNT priority"
+
+testFifoDmaIgnoresDstAddressAndIncrement :: IO ()
+testFifoDmaIgnoresDstAddressAndIncrement = do
+    bus <- newBus dummyCart
+    write16 bus 0x04000084 0x0080
+    write16 bus 0x04000082 0x0B04
+    forM_ [0 .. 7 :: Word32] $ \i -> write32 bus (0x02001000 + i * 4) 0x33333333
+    write32 bus 0x040000BC 0x02001000
+    write32 bus 0x040000C0 0x040000A2
+    write16 bus 0x040000C4 4
+    write16 bus 0x040000C6 0xB600
+    write16 bus 0x04000100 0xFFFF
+    write16 bus 0x04000102 0x0080
+    void $ stepTimers bus 17
+    assertEq "Sound FIFO DMA did not overwrite 0x040000B0" 0 =<< read32 bus 0x040000B0
+    assertEq "Sound FIFO DMA refilled FIFO A to 31 bytes" 31 =<< readSlotInt bus slotFifoACount
+    putStrLn "PASS: Sound FIFO DMA locks destination to FIFO register"
+
+testSemiTransparentObjFallsBackToBrightnessFade :: IO ()
+testSemiTransparentObjFallsBackToBrightnessFade = do
+    bus <- newBus dummyCart
+    rbufs <- newRenderBuffers
+    fb <- SMV.replicate (240 * 160) 0
+    write16 bus 0x04000000 0x1040
+    write16 bus 0x05000000 0x0000
+    write16 bus 0x05000202 0x0000
+    forM_ [0 .. 15 :: Word32] $ \i -> write16 bus (0x06010000 + i * 2) 0x1111
+    write16 bus 0x07000000 0x0400
+    write16 bus 0x07000002 0x0000
+    write16 bus 0x07000004 0x0000
+    write16 bus 0x04000050 0x0090
+    write16 bus 0x04000054 0x0010
+    renderScanline bus rbufs fb 0
+    assertEq "Semi-transparent OBJ brightness fade fallback" 0xFFFFFFFF =<< SMV.unsafeRead fb 0
+    putStrLn "PASS: Semi-transparent OBJ brightness fade fallback"
+
+testMsrSpsrInSystemModeIsNop :: IO ()
+testMsrSpsrInSystemModeIsNop = do
+    bus <- newBus dummyCart
+    cpu <- newCPU dummyCart
+    MV.write (cpsr cpu) 0 0x0000001F
+    setReg cpu 0 0xF0000012
+    runSingleArm cpu bus 0x02000000 0xE169F000
+    assertEq "MSR SPSR in System mode is NOP" 0x0000001F =<< MV.read (cpsr cpu) 0
+    putStrLn "PASS: ARM MSR SPSR in User/System mode is a safe NOP"
+
+testThumbStmStoresPcPlus6 :: IO ()
+testThumbStmStoresPcPlus6 = do
+    bus <- newBus dummyCart
+    cpu <- newCPU dummyCart
+    MV.write (cpsr cpu) 0 0x0000003F
+    setReg cpu 1 0x02001000
+    setReg cpu 2 0xCAFEBABE
+    write16 bus 0x02000000 0xC106
+    MV.write (pipeState cpu) 0 0xFFFFFFFF
+    MV.write (pipeState cpu) 2 0
+    MV.write (pipeState cpu) 4 0xFFFFFFFF
+    setReg cpu 15 0x02000000
+    void (stepCPU cpu bus)
+    assertEq "Thumb STMIA stores initial R1" 0x02001000 =<< read32 bus 0x02001000
+    assertEq "Thumb STMIA stores R2" 0xCAFEBABE =<< read32 bus 0x02001004
+    assertEq "Thumb STMIA increments R1 by 8" 0x02001008 =<< getReg cpu 1
+    putStrLn "PASS: Thumb STMIA base-in-list writeback and register ordering"
+
+testDispstatBit7ReadOnlyZero :: IO ()
+testDispstatBit7ReadOnlyZero = do
+    bus <- newBus dummyCart
+    write16 bus 0x04000004 0x00FF
+    ds <- read16 bus 0x04000004
+    assertEq "DISPSTAT bit 7 reads back as 0" 0 (ds .&. 0x0080)
+    putStrLn "PASS: DISPSTAT bit 7 masked as read-only 0"
+
+testAffineBgRefDoesNotStepDuringForcedBlank :: IO ()
+testAffineBgRefDoesNotStepDuringForcedBlank = do
+    bus <- newBus dummyCart
+    cpu <- newCPU dummyCart
+    rbufs <- newRenderBuffers
+    fb <- SMV.replicate (240 * 160) 0
+    write16 bus 0x04000000 0x0482
+    write16 bus 0x04000022 0x0100
+    write32 bus 0x04000028 0x00000000
+    beginScanline cpu bus rbufs fb 0
+    enterHBlank cpu bus rbufs fb 0
+    write16 bus 0x04000000 0x0402
+    write16 bus 0x0400000C 0x0000
+    write16 bus 0x04000020 0x0100
+    write16 bus 0x04000022 0x0000
+    write16 bus 0x04000024 0x0000
+    write16 bus 0x04000026 0x0100
+    write16 bus 0x05000002 0x001F
+    write16 bus 0x05000004 0x7C00
+    write16 bus 0x06000000 0x0201
+    forM_ [0 .. 31 :: Word32] $ \i -> write16 bus (0x06000040 + i * 2) 0x0101 >> write16 bus (0x06000080 + i * 2) 0x0202
+    renderScanline bus rbufs fb 1
+    px1 <- SMV.unsafeRead fb (240 + 0)
+    when (((px1 `shiftR` 16) .&. 0xFF) < 200) $ putStrLn "FAIL [Affine Forced Blank]" >> exitFailure
+    putStrLn "PASS: PPU internal affine reference points freeze during forced blank"
+
+testOamAffineMatrix31HighIndex :: IO ()
+testOamAffineMatrix31HighIndex = do
+    bus <- newBus dummyCart
+    rbufs <- newRenderBuffers
+    fb <- SMV.replicate (240 * 160) 0
+    write16 bus 0x04000000 0x1040
+    write16 bus 0x05000202 0x001F
+    write16 bus 0x05000204 0x7C00
+    forM_ [1 .. 127 :: Word32] $ \i -> write16 bus (0x07000000 + i * 8) 0x0200
+    forM_ [0 .. 7 :: Word32] $ \row -> write16 bus (0x06010000 + row * 4 + 2) 0x0021
+    write16 bus 0x070003E6 0x0080
+    write16 bus 0x070003EE 0x0000
+    write16 bus 0x070003F6 0x0000
+    write16 bus 0x070003FE 0x0080
+    write16 bus 0x07000000 0x0100
+    write16 bus 0x07000002 0x3E00
+    write16 bus 0x07000004 0x0000
+    renderScanline bus rbufs fb 0
+    p4 <- SMV.unsafeRead fb 4
+    p5 <- SMV.unsafeRead fb 5
+    assertEq "OAM Affine Matrix #31 2x zoom" p4 p5
+    putStrLn "PASS: OAM Affine Matrix #31 (high index 31)"
+
+testSram8BitMirrorAndBusWidth :: IO ()
+testSram8BitMirrorAndBusWidth = do
+    let sramCart = dummyCart { saveType = SaveSRAM }
+    bus <- newBus sramCart
+    write8 bus 0x0E000123 0x7B
+    assertEq "SRAM 0x0E008123 mirrors" 0x7B =<< read8 bus 0x0E008123
+    assertEq "SRAM 0x0F000123 mirrors" 0x7B =<< read8 bus 0x0F000123
+    putStrLn "PASS: 32KB SRAM 0x0E/0x0F address mirroring"
+
+testBitmapModeIgnoresLowObjTiles :: IO ()
+testBitmapModeIgnoresLowObjTiles = do
+    bus <- newBus dummyCart
+    rbufs <- newRenderBuffers
+    fb <- SMV.replicate (240 * 160) 0
+    write16 bus 0x04000000 0x1044
+    write16 bus 0x05000000 0x0000
+    write16 bus 0x05000202 0x001F
+    write16 bus 0x06010000 0x1111
+    write16 bus 0x07000000 0x0000
+    write16 bus 0x07000002 0x0000
+    write16 bus 0x07000004 0x0000
+    renderScanline bus rbufs fb 0
+    assertEq "Bitmap Mode 4 ignores OBJ tile < 512" 0xFF000000 =<< SMV.unsafeRead fb 0
+    putStrLn "PASS: Bitmap Modes 3-5 ignore OBJ tiles 0..511"

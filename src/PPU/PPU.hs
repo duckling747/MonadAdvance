@@ -77,18 +77,20 @@ enterHBlank cpu bus rbufs fb line = do
         when (prev < 240) $
             renderScanlineRange bus rbufs fb (fromIntegral line) prev 240
         writeScalarInt (busScalars bus) 36 240
-        pb2 <- fromIntegral <$> read16 bus 0x04000022 :: IO Int16
-        pd2 <- fromIntegral <$> read16 bus 0x04000026 :: IO Int16
-        pb3 <- fromIntegral <$> read16 bus 0x04000032 :: IO Int16
-        pd3 <- fromIntegral <$> read16 bus 0x04000036 :: IO Int16
-        let addRef :: ScalarSlot -> Int16 -> IO ()
-            addRef sl d = do
-                cur <- readSlotI32 bus sl
-                writeSlotI32 bus sl (cur + fromIntegral d)
-        addRef slotBg2RefX pb2
-        addRef slotBg2RefY pd2
-        addRef slotBg3RefX pb3
-        addRef slotBg3RefY pd3
+        dispcnt <- read16 bus 0x04000000
+        when (not (testBit dispcnt 7)) $ do
+            pb2 <- fromIntegral <$> read16 bus 0x04000022 :: IO Int16
+            pd2 <- fromIntegral <$> read16 bus 0x04000026 :: IO Int16
+            pb3 <- fromIntegral <$> read16 bus 0x04000032 :: IO Int16
+            pd3 <- fromIntegral <$> read16 bus 0x04000036 :: IO Int16
+            let addRef :: ScalarSlot -> Int16 -> IO ()
+                addRef sl d = do
+                    cur <- readSlotI32 bus sl
+                    writeSlotI32 bus sl (cur + fromIntegral d)
+            addRef slotBg2RefX pb2
+            addRef slotBg2RefY pd2
+            addRef slotBg3RefX pb3
+            addRef slotBg3RefY pd3
 
     dispstatNow <- read16 bus 0x04000004
     let stHb = setBit dispstatNow 1

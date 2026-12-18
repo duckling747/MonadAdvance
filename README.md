@@ -38,11 +38,17 @@ A full-speed Game Boy Advance (`AGB-001`) emulator written in pure Haskell with 
 
 ## Build & Run
 
-Requires GHC and `cabal-install` with `SDL2` installed on your system:
+Requires GHC, `cabal-install`, `SDL2`, and a compatible `llvm` toolchain installed on your system:
 
 ```bash
 cabal build -O2
 cabal run monadadvance -- path/to/rom.gba
+```
+
+To build without LLVM using GHC's native code generator instead:
+
+```bash
+cabal build -O2 --ghc-options="-fasm"
 ```
 
 ## Usage

@@ -806,16 +806,16 @@ write8 bus@Bus{..} addr val = case addr `shiftR` 24 of
         off | off < 0x58 && off /= 0x04 && off /= 0x06 -> do
             flushPpuMidScanline bus
             MV.write ioRegs (fromIntegral off) val
-            when (off == 0x2B) $ do
+            when (off >= 0x28 && off <= 0x2B) $ do
                 raw <- read32 bus 0x04000028
                 writeSlotI32 bus slotBg2RefX ((fromIntegral (raw `shiftL` 4) :: Int32) `shiftR` 4)
-            when (off == 0x2F) $ do
+            when (off >= 0x2C && off <= 0x2F) $ do
                 raw <- read32 bus 0x0400002C
                 writeSlotI32 bus slotBg2RefY ((fromIntegral (raw `shiftL` 4) :: Int32) `shiftR` 4)
-            when (off == 0x3B) $ do
+            when (off >= 0x38 && off <= 0x3B) $ do
                 raw <- read32 bus 0x04000038
                 writeSlotI32 bus slotBg3RefX ((fromIntegral (raw `shiftL` 4) :: Int32) `shiftR` 4)
-            when (off == 0x3F) $ do
+            when (off >= 0x3C && off <= 0x3F) $ do
                 raw <- read32 bus 0x0400003C
                 writeSlotI32 bus slotBg3RefY ((fromIntegral (raw `shiftL` 4) :: Int32) `shiftR` 4)
 

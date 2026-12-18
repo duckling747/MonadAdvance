@@ -297,6 +297,9 @@ main = do
     testVramOamByteWriteHardwareQuirks
     testControlFlowDifferentialFuzzer
     testVBlankIntrWaitIgnoresSpuriousIrqs
+    testMode7PerspectiveScanlineSplit
+    testArmLdmSpsrReturnToThumb
+    testRomMirrorsAndOamAffineMatrix2
 
     hasRomsDir <- doesDirectoryExist "test/roms"
     when hasRomsDir $ do
@@ -3236,3 +3239,112 @@ testVBlankIntrWaitIgnoresSpuriousIrqs = do
     runCycles cpu bus False 200
     assertEq "VBlank IRQ woke VBlankIntrWait and resumed execution (R4 == 0x77)" 0x77 =<< getReg cpu 4
     putStrLn "PASS: BIOS VBlankIntrWait ignores spurious HBlank/Timer IRQs and wakes only on VBlank"
+
+
+testMode7PerspectiveScanlineSplit :: IO ()
+testMode7PerspectiveScanlineSplit = do
+    -- Simulate Mode 7 racing perspective: HBlank rewrites BG2PA (scale) + BG2X lower halfword per scanline!
+    bus <- newBus dummyCart
+    cpu <- newCPU dummyCart
+    rbufs <- newRenderBuffers
+    fb <- SMV.replicate (240 * 160) 0
+
+    write16 bus 0x04000000 0x0402 -- Mode 2 + BG2
+    write16 bus 0x0400000C 0x0000 -- 128x128
+    write16 bus 0x05000002 0x001F -- pal 1 = red
+    write16 bus 0x05000004 0x7C00 -- pal 2 = blue
+    write16 bus 0x06000000 0x0201 -- map (0,0)=tile 1, (1,0)=tile 2
+    forM_ [0 .. 31 :: Word32] $ \i -> do
+        write16 bus (0x06000040 + i * 2) 0x0101 -- tile 1 = red
+        write16 bus (0x06000080 + i * 2) 0x0202 -- tile 2 = blue
+
+    -- Scanline 0: BG2X = 0.0 -> pixel 0 samples tile 1 (red)
+    write32 bus 0x04000028 0x00000000
+    write16 bus 0x04000020 0x0100
+    write16 bus 0x04000022 0x0000
+    beginScanline cpu bus rbufs fb 0
+    enterHBlank cpu bus rbufs fb 0
+
+    -- During HBlank after line 0, write ONLY lower 16 bits of BG2X (0x04000028 = 0x0800 -> +8.0 texels -> tile 2!)
+    write16 bus 0x04000028 0x0800
+    beginScanline cpu bus rbufs fb 1
+    enterHBlank cpu bus rbufs fb 1
+
+    px0 <- SMV.unsafeRead fb 0
+    px1 <- SMV.unsafeRead fb 240
+    let r0 = (px0 `shiftR` 16) .&. 0xFF
+        b1 = px1 .&. 0xFF
+    when (r0 < 200 || b1 < 200) $ do
+        putStrLn ("FAIL [Mode 7 HBlank lower-16-bit BG2X update]: line0 r=" <> show r0 <> " line1 b=" <> show b1)
+        exitFailure
+    putStrLn "PASS: Mode 7 HBlank partial 16-bit BG2X/BG2Y perspective reload"
+
+testArmLdmSpsrReturnToThumb :: IO ()
+testArmLdmSpsrReturnToThumb = do
+    -- Execute ARM LDMFD SP!, {R0, PC}^ (0xE8FD8001) in ModeIRQ where SPSR_irq has Thumb bit (0x3F)
+    -- and verify CPU atomically restores ModeSYS + Thumb state and clears bit 0 of target PC!
+    bus <- newBus dummyCart
+    cpu <- newCPU dummyCart
+    runSingleArm cpu bus 0x02000000 0xE321F012 -- enter ModeIRQ (0x12)
+    setReg cpu 0 0x0000003F                    -- SYS mode + Thumb bit (bit 5 = 1)
+    runSingleArm cpu bus 0x02000004 0xE169F000 -- MSR SPSR_fsxc, R0
+
+    -- Push R0 = 0xCAFEBABE and return PC = 0x02000401 (bit 0 set) onto IRQ stack (0x03007F98)
+    write32 bus 0x03007F98 0xCAFEBABE
+    write32 bus 0x03007F9C 0x02000401
+    setReg cpu 13 0x03007F98
+    runSingleArm cpu bus 0x02000008 0xE8FD8001 -- LDMFD SP!, {R0, PC}^
+
+    cpsrNow <- MV.read (cpsr cpu) 0
+    assertEq "LDMFD ^ restored ModeSYS + Thumb (0x3F)" 0x3F (cpsrNow .&. 0xFF)
+    assertEq "LDMFD ^ aligned Thumb return PC to 0x02000400" 0x02000400 =<< getReg cpu 15
+    assertEq "LDMFD ^ popped R0 == 0xCAFEBABE" 0xCAFEBABE =<< getReg cpu 0
+    putStrLn "PASS: ARM LDMFD {..., PC}^ exception return directly into Thumb mode"
+
+testRomMirrorsAndOamAffineMatrix2 :: IO ()
+testRomMirrorsAndOamAffineMatrix2 = do
+    -- 1. Verify ROM mirrors at 0x08000000, 0x0A000000, and 0x0C000000 return identical data
+    let cart = Cartridge "MIRR" "AMIR" SaveNone SensorNone $ runST $ do
+            mba <- newByteArray 0x200
+            fillByteArray mba 0 0x200 0
+            fillByteArray mba 0x100 1 0x78
+            fillByteArray mba 0x101 1 0x56
+            fillByteArray mba 0x102 1 0x34
+            fillByteArray mba 0x103 1 0x12
+            unsafeFreezeByteArray mba
+    bus <- newBus cart
+    w08 <- read32 bus 0x08000100
+    w0A <- read32 bus 0x0A000100
+    w0C <- read32 bus 0x0C000100
+    assertEq "ROM WS0 == 0x12345678" 0x12345678 w08
+    assertEq "ROM WS1 mirror (0x0A000100) == WS0" w08 w0A
+    assertEq "ROM WS2 mirror (0x0C000100) == WS0" w08 w0C
+
+    -- 2. Verify OAM Affine Matrix #2 (matIdx = 2 -> base 0x40: PA=0x46, PB=0x4E, PC=0x56, PD=0x5E)
+    -- Set Matrix #2 to 2x zoom (PA=0x0080, PD=0x0080) and bind Sprite 0 to Matrix #2 (attr1 bits 13:9 = 2 -> 0x0400)
+    rbufs <- newRenderBuffers
+    fb <- SMV.replicate (240 * 160) 0
+    write16 bus 0x04000000 0x1040 -- Mode 0 + 1D OBJ + OBJ enable
+    write16 bus 0x05000202 0x001F -- OBJ pal 1 = red
+    write16 bus 0x05000204 0x7C00 -- OBJ pal 2 = blue
+    forM_ [1 .. 127 :: Word32] $ \i -> write16 bus (0x07000000 + i * 8) 0x0200 -- hide sprites 1..127
+    forM_ [0 .. 7 :: Word32] $ \row -> write16 bus (0x06010000 + row * 4 + 2) 0x0021 -- OBJ tile 0 px4..5=red, px6..7=blue
+
+    write16 bus 0x07000046 0x0080 -- Matrix 2 PA = 0.5 (2x zoom)
+    write16 bus 0x0700004E 0x0000 -- Matrix 2 PB = 0
+    write16 bus 0x07000056 0x0000 -- Matrix 2 PC = 0
+    write16 bus 0x0700005E 0x0080 -- Matrix 2 PD = 0.5 (2x zoom)
+
+    write16 bus 0x07000000 0x0100 -- Y=0, affine normal (objMode=1 -> 0x0100), 8x8
+    write16 bus 0x07000002 0x0400 -- X=0, affine matrix = 2 (2 << 9 = 0x0400), 8x8
+    write16 bus 0x07000004 0x0000 -- tile 0
+
+    renderScanline bus rbufs fb 0
+    p4 <- SMV.unsafeRead fb 4
+    p5 <- SMV.unsafeRead fb 5
+    p6 <- SMV.unsafeRead fb 6
+    assertEq "OAM Affine Matrix #2 2x zoom duplicates texel 4 onto screen x=4,5" p4 p5
+    when (p4 == p6) $ do
+        putStrLn "FAIL [OAM Affine Matrix #2]: screen x=6 did not advance to texel 5"
+        exitFailure
+    putStrLn "PASS: ROM WS0/WS1/WS2 mirroring and OAM Affine Matrix #2 indexing"

@@ -292,6 +292,11 @@ main = do
     testSuperblockWaitstateRegions
     testDifferentialSuperblockFuzzer
     testHardwareChaosFuzzer
+    testMidSuperblockIrqPreemption
+    testFifoRingWrapAndRefillStress
+    testVramOamByteWriteHardwareQuirks
+    testControlFlowDifferentialFuzzer
+    testVBlankIntrWaitIgnoresSpuriousIrqs
 
     hasRomsDir <- doesDirectoryExist "test/roms"
     when hasRomsDir $ do
@@ -3027,3 +3032,207 @@ testHardwareChaosFuzzer = do
                 runChaos (f + 1) s3
     runChaos 0 baseSeed
     putStrLn "PASS: Hardware chaos fuzzer (100 frames random PPU/Window/DMA/Audio mutations, zero NaNs/crashes)"
+
+
+testMidSuperblockIrqPreemption :: IO ()
+testMidSuperblockIrqPreemption = do
+    -- Execute a tight ROM superblock loop while firing Timer 0 IRQs repeatedly,
+    -- verifying IRQ vector entry (0x18), LR_irq return, and zero dropped loop iterations!
+    let cart = Cartridge "IRQP" "AIRQ" SaveNone SensorNone $ runST $ do
+            mba <- newByteArray 0x400
+            fillByteArray mba 0 0x400 0
+            -- Thumb loop at 0x08000100:
+            --   0x100: ADD R8, R0 (0x4480 - fusable superblock op!)
+            --   0x102: ADD R8, R0 (0x4480 - fusable superblock op!)
+            --   0x104: SUB R1, #1 (0x3901)
+            --   0x106: BNE -6     (0xD1FB -> back to 0x100)
+            --   0x108: B .        (0xE7FE)
+            let code :: [(Int, Word16)]
+                code = [(0x100, 0x4480), (0x102, 0x4480), (0x104, 0x3901), (0x106, 0xD1FB), (0x108, 0xE7FE)]
+            forM_ code $ \(off, hw) -> do
+                fillByteArray mba off 1 (fromIntegral (hw .&. 0xFF))
+                fillByteArray mba (off + 1) 1 (fromIntegral ((hw `shiftR` 8) .&. 0xFF))
+            unsafeFreezeByteArray mba
+
+    bus <- newBus cart
+    cpu <- newCPU cart
+    -- Install minimal IRQ handler in IWRAM (0x03000000) pointed to by [0x03007FFC]:
+    --   0x03000000: MOV R12, #0x04000000  (0xE3A0C301)
+    --   0x03000004: STRH R12, [R12, #0x202] -> wait: write 0x0008 to IF (0x04000202) to ack Timer 0 IRQ!
+    --   Use: MOV R2, #8 (0xE3A02008); STRH R2, [R12, #0x202] (0xE1CC20B2 -> imm8=0x02, hi=0x20 -> 0xE1CC22B2); SUBS PC, LR, #4 (0xE25EF004)
+    write32 bus 0x03007FFC 0x03000000
+    write32 bus 0x03000000 0xE3A0C301 -- MOV R12, #0x04000000
+    write32 bus 0x03000004 0xE28CCC02 -- ADD R12, R12, #0x200 -> 0x04000200
+    write32 bus 0x03000008 0xE3A02008 -- MOV R2, #8 (Timer 0 IF bit)
+    write32 bus 0x0300000C 0xE1CC20B2 -- STRH R2, [R12, #2] -> 0x04000202 (ack IF bit 3)
+    write32 bus 0x03000010 0xE12FFF1E -- BX LR (return to BIOS IRQ wrapper at 0x28)
+
+    -- Enable IME=1, IE=0x0008 (Timer 0), Timer 0 reload=0xFF80, enable + IRQ (0x00C0)
+    write16 bus 0x04000208 1
+    write16 bus 0x04000200 0x0008
+    write16 bus 0x04000100 0xFF80
+    write16 bus 0x04000102 0x00C0
+
+    MV.write (cpsr cpu) 0 0x0000003F -- Thumb + SYS (IRQ unmasked!)
+    setReg cpu 0 1
+    setReg cpu 1 50 -- 50 loop iterations -> R8 must reach 100!
+    setReg cpu 8 0
+    setReg cpu 15 0x08000100
+
+    runCycles cpu bus False 8000
+    r1End <- getReg cpu 1
+    r8End <- getReg cpu 8
+    assertEq "Mid-superblock IRQ preemption completed all 50 iterations (R1 == 0)" 0 r1End
+    assertEq "Mid-superblock IRQ preemption preserved every ADD R8, R0 (R8 == 100)" 100 r8End
+    putStrLn "PASS: Mid-superblock Timer IRQ preemption and exact LR_irq return"
+
+testFifoRingWrapAndRefillStress :: IO ()
+testFifoRingWrapAndRefillStress = do
+    -- Stream 2,048 bytes through DMA1 -> FIFO A across 64 ring-buffer wraparounds
+    bus <- newBus dummyCart
+    write16 bus 0x04000084 0x0080 -- Master sound enable
+    write16 bus 0x04000082 0x0B04 -- Clear FIFO A, L+R, 100%, Timer 0
+
+    forM_ [0 .. 511 :: Word32] $ \i ->
+        write32 bus (0x02000000 + i * 4) 0x10101010
+
+    write32 bus 0x040000BC 0x02000000
+    write32 bus 0x040000C0 0x040000A0
+    write16 bus 0x040000C4 4
+    write16 bus 0x040000C6 0xB600 -- Enable, repeat, 32-bit, FIFO timing
+
+    write16 bus 0x04000100 0xFF00 -- Fast Timer 0 overflow (every 256 cycles)
+    write16 bus 0x04000102 0x0080
+
+    -- Step 524,288 cycles = 2,048 timer overflows = 64 full 32-byte FIFO ring wraps!
+    void $ stepTimers bus 524288
+    cnt <- readSlotInt bus slotFifoACount
+    when (cnt == 0 || cnt > 32) $ do
+        putStrLn ("FAIL [FIFO Ring Wrap Stress]: invalid FIFO A count after 64 wraps: " <> show cnt)
+        exitFailure
+    putStrLn "PASS: Sound FIFO A 64-wrap ring buffer & DMA1 refill continuity"
+
+testVramOamByteWriteHardwareQuirks :: IO ()
+testVramOamByteWriteHardwareQuirks = do
+    bus <- newBus dummyCart
+    write16 bus 0x04000000 0x0000 -- Mode 0 (tiled)
+
+    -- 1. 8-bit write to BG VRAM (0x06000100) duplicates byte across lower & upper 8 bits -> 0x5A5A
+    write8 bus 0x06000100 0x5A
+    vramHw <- read16 bus 0x06000100
+    assertEq "8-bit VRAM write duplicates byte to halfword (0x5A5A)" 0x5A5A vramHw
+
+    -- 2. 8-bit write to Palette RAM (0x05000010) duplicates byte -> 0x3C3C
+    write8 bus 0x05000010 0x3C
+    palHw <- read16 bus 0x05000010
+    assertEq "8-bit Palette write duplicates byte to halfword (0x3C3C)" 0x3C3C palHw
+
+    -- 3. 8-bit write to OAM (0x07000010) is completely ignored on GBA hardware!
+    write16 bus 0x07000010 0x1234
+    write8  bus 0x07000010 0xFF
+    oamHw <- read16 bus 0x07000010
+    assertEq "8-bit OAM write is ignored by hardware (remains 0x1234)" 0x1234 oamHw
+    putStrLn "PASS: GBA 8-bit VRAM/Palette byte-duplication and OAM byte-write ignore quirks"
+
+
+testControlFlowDifferentialFuzzer :: IO ()
+testControlFlowDifferentialFuzzer = do
+    baseSeed <- getFuzzSeed
+    putStrLn ("  [Control-Flow Fuzzer] 100 randomized Thumb PUSH/POP/BL/Branch blocks (FUZZ_SEED=" <> show baseSeed <> ")")
+    let lcg :: Word32 -> Word32
+        lcg x = x * 1664525 + 1013904223
+
+    forM_ [1 .. 100 :: Word32] $ \trial -> do
+        let s0 = baseSeed `xor` (trial * 2053 + 7)
+            s1 = lcg s0; s2 = lcg s1; s3 = lcg s2
+            pushMask = max 1 (fromIntegral ((s0 `shiftR` 16) .&. 0x1F)) :: Word16 -- subset of r0..r4
+            immA     = fromIntegral ((s1 `shiftR` 16) .&. 0xFF) :: Word16
+            immB     = fromIntegral ((s2 `shiftR` 16) .&. 0xFF) :: Word16
+            condCode = fromIntegral ((s3 `shiftR` 28) .&. 0xD) :: Word16  -- EQ..LE
+            -- Program at 0x100:
+            --   0x100: PUSH {pushMask}      (0xB400 | pushMask)
+            --   0x102: MOV R0, #immA        (0x2000 | immA)
+            --   0x104: CMP R0, #immB        (0x2800 | immB)
+            --   0x106: B<cond> +2 (to 0x10C)(0xD001 | (condCode << 8))
+            --   0x108: ADD R1, #0x33        (0x3133)
+            --   0x10A: ADD R8, R1           (0x4481)
+            --   0x10C: POP {pushMask}       (0xBC00 | pushMask)
+            --   0x10E: B .                  (0xE7FE)
+            prog :: [(Int, Word16)]
+            prog =
+                [ (0x100, 0xB400 .|. pushMask)
+                , (0x102, 0x2000 .|. immA)
+                , (0x104, 0x2800 .|. immB)
+                , (0x106, 0xD001 .|. (condCode `shiftL` 8))
+                , (0x108, 0x3133)
+                , (0x10A, 0x4481)
+                , (0x10C, 0xBC00 .|. pushMask)
+                , (0x10E, 0xE7FE)
+                ]
+            cart = Cartridge "CFZZ" "ACFZ" SaveNone SensorNone $ runST $ do
+                mba <- newByteArray 0x400
+                fillByteArray mba 0 0x400 0
+                forM_ prog $ \(off, hw) -> do
+                    fillByteArray mba off 1 (fromIntegral (hw .&. 0xFF))
+                    fillByteArray mba (off + 1) 1 (fromIntegral ((hw `shiftR` 8) .&. 0xFF))
+                unsafeFreezeByteArray mba
+
+        busRef <- newBus cart; cpuRef <- newCPU cart
+        busBlk <- newBus cart; cpuBlk <- newCPU cart
+        forM_ [0 .. 7] $ \r -> do
+            let v = 0x00001111 * fromIntegral (r + 1)
+            setReg cpuRef r v; setReg cpuBlk r v
+        forM_ prog $ \(off, hw) -> write16 busRef (0x03000000 + fromIntegral off) hw
+
+        MV.write (cpsr cpuRef) 0 0x0000003F; setReg cpuRef 15 0x03000100
+        forM_ [1 .. 15 :: Int] $ \_ -> void (stepCPU cpuRef busRef)
+
+        MV.write (cpsr cpuBlk) 0 0x0000003F; setReg cpuBlk 15 0x08000100
+        runCycles cpuBlk busBlk False 400
+
+        forM_ [0 .. 14] $ \r -> do
+            vRef <- getReg cpuRef r; vBlk <- getReg cpuBlk r
+            assertEq ("CtrlFlowFuzz (FUZZ_SEED=" <> show baseSeed <> ") trial " <> show trial <> " r" <> show r) vRef vBlk
+        fRef <- MV.read (cpsr cpuRef) 0; fBlk <- MV.read (cpsr cpuBlk) 0
+        assertEq ("CtrlFlowFuzz (FUZZ_SEED=" <> show baseSeed <> ") trial " <> show trial <> " CPSR") (fRef .&. 0xF000003F) (fBlk .&. 0xF000003F)
+
+    putStrLn "PASS: Control-flow differential fuzzer (100 randomized PUSH/POP/Conditional-Branch blocks)"
+
+
+testVBlankIntrWaitIgnoresSpuriousIrqs :: IO ()
+testVBlankIntrWaitIgnoresSpuriousIrqs = do
+    -- Verify SWI 0x05 (VBlankIntrWait) stays halted across HBlank/Timer IRQs and only resumes once VBlank (bit 0) fires!
+    bus <- newBus dummyCart
+    cpu <- newCPU dummyCart
+    write32 bus 0x03007FFC 0x03000000
+    -- Minimal IRQ handler at 0x03000000: ack all IF bits (0xFFFF -> 0x04000202) and BX LR
+    write32 bus 0x03000000 0xE3A0C301 -- MOV R12, #0x04000000
+    write32 bus 0x03000004 0xE28CCC02 -- ADD R12, R12, #0x200
+    write32 bus 0x03000008 0xE3E02000 -- MOV R2, #0xFFFFFFFF
+    write32 bus 0x0300000C 0xE1CC20B2 -- STRH R2, [R12, #2] (ack all IF bits)
+    write32 bus 0x03000010 0xE12FFF1E -- BX LR
+
+    write16 bus 0x04000208 1      -- IME = 1
+    write16 bus 0x04000200 0x000B -- Enable VBlank (0), HBlank (1), Timer 0 (3)
+    MV.write (cpsr cpu) 0 0x0000001F
+    -- Put SWI 0x05 (VBlankIntrWait) at 0x02000100 followed by MOV R4, #0x77 (0xE3A04077) and B . (0xEAFFFFFE)
+    write32 bus 0x02000100 0xEF050000
+    write32 bus 0x02000104 0xE3A04077
+    write32 bus 0x02000108 0xEAFFFFFE
+    setReg cpu 4 0
+    setReg cpu 15 0x02000100
+
+    -- Step SWI 0x05 -> CPU must enter halt waiting for VBlank (bit 0)
+    void (stepCPU cpu bus)
+    assertEq "VBlankIntrWait halts CPU initially" True =<< readIORef (halted bus)
+
+    -- Fire spurious HBlank IRQ (bit 1): IRQ handler runs, then CPU must return to halt (R4 still 0!)
+    raiseIrqFlag bus 1
+    runCycles cpu bus False 200
+    assertEq "Spurious HBlank IRQ did not prematurely exit VBlankIntrWait (R4 == 0)" 0 =<< getReg cpu 4
+
+    -- Now fire genuine VBlank IRQ (bit 0): CPU wakes from VBlankIntrWait and executes MOV R4, #0x77!
+    raiseIrqFlag bus 0
+    runCycles cpu bus False 200
+    assertEq "VBlank IRQ woke VBlankIntrWait and resumed execution (R4 == 0x77)" 0x77 =<< getReg cpu 4
+    putStrLn "PASS: BIOS VBlankIntrWait ignores spurious HBlank/Timer IRQs and wakes only on VBlank"

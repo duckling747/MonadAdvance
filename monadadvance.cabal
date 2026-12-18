@@ -20,8 +20,8 @@ name:               monadadvance
 -- PVP summary:     +-+------- breaking API changes
 --                  | | +----- non-breaking API additions
 --                  | | | +--- code changes with no API change
-version:            2.2.0.1
-stability:          beta
+version:            3.0.0.0
+stability:          stable
 
 -- A short (one-line) description of the package.
 synopsis:           Full-speed Game Boy Advance emulator in pure Haskell

@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="assets/icon_1024.png" alt="MonadAdvance Logo" width="160" />
+  <img src="assets/logo.png" alt="MonadAdvance Logo" width="160" />
   <h1>MonadAdvance</h1>
   <p><strong>Full-speed Game Boy Advance emulator in pure Haskell</strong></p>
 </div>

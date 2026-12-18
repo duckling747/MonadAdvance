@@ -6,7 +6,7 @@ if [[ "${GITHUB_REF_NAME:-}" == v* ]]; then
   VERSION="${GITHUB_REF_NAME#v}"
 else
   VERSION="$(awk '/^version:/{print $2; exit}' monadadvance.cabal)"
-  VERSION="${VERSION:-3.0.0.0}"
+  VERSION="${VERSION:-3.0.0.1}"
 fi
 APP="MonadAdvance.app"
 APP_EXEC="MonadAdvance"

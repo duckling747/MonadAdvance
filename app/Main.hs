@@ -176,7 +176,7 @@ runEmulatorApp initialRomPath = do
     free gridPtr
 
     showGridRef    <- newIORef True
-    showPerfRef    <- newIORef True
+    showPerfRef    <- newIORef False
     subTimesRef    <- newIORef (0 :: Word64, 0 :: Word64)
     forceUploadRef <- newIORef True
     sessionRef     <- newIORef Nothing

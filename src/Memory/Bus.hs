@@ -478,6 +478,7 @@ read8 Bus{..} addr = case addr `shiftR` 24 of
     r | r >= 0x08 && r <= 0x0D ->
         if cartSaveType == SaveEEPROM && r == 0x0D && (sizeofByteArray rom <= 0x01000000 || (addr .&. 0x01FFFF00) == 0x01FFFF00)
             then do
+                flushPendingEeprom6Bit Bus{..}
                 remBits <- readIORef eepromBits
                 if remBits > 0
                     then do
@@ -547,6 +548,7 @@ read16 bus@Bus{..} addr =
         r | r >= 0x08 && r <= 0x0D
             && cartSaveType == SaveEEPROM
             && r == 0x0D && (sizeofByteArray rom <= 0x01000000 || (aligned .&. 0x01FFFF00) == 0x01FFFF00) -> do
+                flushPendingEeprom6Bit bus
                 remBits <- readIORef eepromBits
                 if remBits > 0
                     then do
@@ -917,6 +919,36 @@ write16 bus@Bus{..} addr val =
             write8 bus aligned       (fromIntegral val)
             write8 bus (aligned + 1) (fromIntegral (val `shiftR` 8))
 
+flushPendingEeprom6Bit :: Bus -> IO ()
+flushPendingEeprom6Bit Bus{..} = do
+    addrBits <- readIORef eepromAddrBits
+    when (addrBits == 0) $ do
+        buf <- readIORef eepromBuffer
+        let bitsToWord bs = foldl (\acc b -> (acc `shiftL` 1) .|. fromIntegral b) (0 :: Word64) bs
+        case buf of
+            (1 : 0 : rest) | length buf == 73 -> do
+                let blockAddr = fromIntegral (bitsToWord (take 6 rest)) :: Int
+                    val64     = bitsToWord (take 64 (drop 6 rest))
+                    base      = blockAddr * 8
+                forM_ [0..7] $ \i -> do
+                    let byteVal = fromIntegral ((val64 `shiftR` ((7 - i) * 8)) .&. 0xFF) :: Word8
+                    MV.write flash (base + i) byteVal
+                writeIORef eepromAddrBits 6
+                writeIORef' saveDirty 120
+                writeIORef eepromBuffer []
+            (1 : 1 : rest) | length buf == 9 -> do
+                let blockAddr = fromIntegral (bitsToWord (take 6 rest)) :: Int
+                    base      = blockAddr * 8
+                val64 <- foldl (\acc i -> do
+                            a <- acc
+                            b <- MV.read flash (base + i)
+                            pure ((a `shiftL` 8) .|. fromIntegral b)) (pure (0 :: Word64)) [0..7]
+                writeIORef eepromAddrBits 6
+                writeIORef eepromOut val64
+                writeIORef eepromBits 68
+                writeIORef eepromBuffer []
+            _ -> pure ()
+
 writeEepromBit :: Bus -> Word8 -> IO ()
 writeEepromBit Bus{..} bitVal = do
     buf <- readIORef eepromBuffer
@@ -924,54 +956,61 @@ writeEepromBit Bus{..} bitVal = do
     let nextBuf = buf ++ [bitVal]
         len     = length nextBuf
         bitsToWord bs = foldl (\acc b -> (acc `shiftL` 1) .|. fromIntegral b) (0 :: Word64) bs
-    case nextBuf of
-        -- 6-bit address (512B EEPROM): Read (1,1 + 6 addr + 1 stop = 9 bits)
-        (1 : 1 : rest) | len == 9 && addrBits /= 14 -> do
+        doWrite6 rest = do
             let blockAddr = fromIntegral (bitsToWord (take 6 rest)) :: Int
-                base      = blockAddr * 8
-            val64 <- foldl (\acc i -> do
-                        a <- acc
-                        b <- MV.read flash (base + i)
-                        pure ((a `shiftL` 8) .|. fromIntegral b)) (pure (0 :: Word64)) [0..7]
-            writeIORef eepromOut val64
-            writeIORef eepromBits 68 -- 4 dummy bits + 64 data bits
-            writeIORef eepromBuffer []
-        -- 6-bit address (512B EEPROM): Write (1,0 + 6 addr + 64 data + 1 stop = 73 bits)
-        (1 : 0 : rest) | len == 73 && addrBits /= 14 -> do
-            let blockAddr = fromIntegral (bitsToWord (take 6 rest)) :: Int
-                dataBits  = take 64 (drop 6 rest)
-                val64     = bitsToWord dataBits
+                val64     = bitsToWord (take 64 (drop 6 rest))
                 base      = blockAddr * 8
             forM_ [0..7] $ \i -> do
                 let byteVal = fromIntegral ((val64 `shiftR` ((7 - i) * 8)) .&. 0xFF) :: Word8
                 MV.write flash (base + i) byteVal
             writeIORef' saveDirty 120
-            writeIORef eepromBuffer []
-        -- 14-bit address (8KB EEPROM): Read (1,1 + 14 addr + 1 stop = 17 bits)
-        (1 : 1 : rest) | len == 17 && addrBits == 14 -> do
-            let blockAddr = fromIntegral (bitsToWord (take 14 rest)) :: Int
-                base      = (blockAddr .&. 0x3FF) * 8
+        doRead6 rest = do
+            let blockAddr = fromIntegral (bitsToWord (take 6 rest)) :: Int
+                base      = blockAddr * 8
             val64 <- foldl (\acc i -> do
                         a <- acc
                         b <- MV.read flash (base + i)
                         pure ((a `shiftL` 8) .|. fromIntegral b)) (pure (0 :: Word64)) [0..7]
             writeIORef eepromOut val64
             writeIORef eepromBits 68
+    case nextBuf of
+        -- Known 6-bit address (512B EEPROM)
+        (1 : 1 : rest) | len == 9 && addrBits == 6 -> do
+            doRead6 rest
+            writeIORef eepromBuffer []
+        (1 : 0 : rest) | len == 73 && addrBits == 6 -> do
+            doWrite6 rest
+            writeIORef eepromBuffer []
+        -- Back-to-back 6-bit write (73 bits ending in 0) followed immediately by a new command (bit 74 == 1)
+        (1 : 0 : rest) | len == 74 && addrBits == 0 && bitVal == 1 && (rest !! 70) == 0 -> do
+            doWrite6 (take 71 rest)
+            writeIORef eepromAddrBits 6
+            writeIORef eepromBuffer [bitVal]
+        -- 14-bit address (8KB EEPROM): Read (1,1 + 14 addr + 1 stop = 17 bits)
+        (1 : 1 : rest) | len == 17 && (addrBits == 0 || addrBits == 14) -> do
+            let blockAddr = fromIntegral (bitsToWord (take 14 rest)) :: Int
+                base      = (blockAddr .&. 0x3FF) * 8
+            val64 <- foldl (\acc i -> do
+                        a <- acc
+                        b <- MV.read flash (base + i)
+                        pure ((a `shiftL` 8) .|. fromIntegral b)) (pure (0 :: Word64)) [0..7]
+            writeIORef eepromAddrBits 14
+            writeIORef eepromOut val64
+            writeIORef eepromBits 68
             writeIORef eepromBuffer []
         -- 14-bit address (8KB EEPROM): Write (1,0 + 14 addr + 64 data + 1 stop = 81 bits)
-        (1 : 0 : rest) | len == 81 && addrBits == 14 -> do
+        (1 : 0 : rest) | len == 81 && (addrBits == 0 || addrBits == 14) -> do
             let blockAddr = fromIntegral (bitsToWord (take 14 rest)) :: Int
-                dataBits  = take 64 (drop 14 rest)
-                val64     = bitsToWord dataBits
+                val64     = bitsToWord (take 64 (drop 14 rest))
                 base      = (blockAddr .&. 0x3FF) * 8
             forM_ [0..7] $ \i -> do
                 let byteVal = fromIntegral ((val64 `shiftR` ((7 - i) * 8)) .&. 0xFF) :: Word8
                 MV.write flash (base + i) byteVal
+            writeIORef eepromAddrBits 14
             writeIORef' saveDirty 120
             writeIORef eepromBuffer []
         _ | len > 82 -> writeIORef eepromBuffer []
         _ -> writeIORef eepromBuffer nextBuf
-
 
 write32 :: Bus -> Word32 -> Word32 -> IO ()
 write32 bus@Bus{..} addr val =

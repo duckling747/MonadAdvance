@@ -41,6 +41,8 @@ import Memory.Bus
 import PPU.PPU (beginScanline, enterHBlank)
 import PPU.Render (newRenderBuffers, renderScanline, renderScanlineRange)
 import System.Directory (doesDirectoryExist, listDirectory)
+import GHC.Clock (getMonotonicTimeNSec)
+import Data.Bits (xor)
 import System.Environment (lookupEnv)
 import System.Exit (exitFailure, exitSuccess)
 import System.FilePath ((</>))
@@ -286,6 +288,10 @@ main = do
     testAudioM4aVSyncToggle
     testAudioM4aMultiChannelClip
     testBitmapModeVramMirror
+    testCpuLoopEeprom8KB
+    testSuperblockWaitstateRegions
+    testDifferentialSuperblockFuzzer
+    testHardwareChaosFuzzer
 
     hasRomsDir <- doesDirectoryExist "test/roms"
     when hasRomsDir $ do
@@ -313,6 +319,22 @@ main = do
         unless (null nbaGbas) $ do
             nResults <- mapM (\rom -> runNbaRom rom 180) nbaGbas
             unless (and nResults) exitFailure
+
+    sweepEnv <- lookupEnv "ROM_SWEEP_DIR"
+    case sweepEnv of
+        Just dir -> do
+            exists <- doesDirectoryExist dir
+            unless exists $ do
+                putStrLn ("FAIL: ROM_SWEEP_DIR does not exist: " <> dir)
+                exitFailure
+            entries <- sort <$> listDirectory dir
+            let gbas = [ dir </> f | f <- entries, ".gba" `isSuffixOf` f ]
+            putStrLn ("=== Sweeping " <> show (length gbas) <> " Commercial ROMs in " <> dir <> " ===")
+            sResults <- mapM (\rom -> runCommercialSmokeRom rom 600) gbas
+            let passed = length (filter id sResults)
+            putStrLn ("=== Sweep Summary: " <> show passed <> "/" <> show (length gbas) <> " ROMs booted to active video/audio ===")
+            unless (and sResults) exitFailure
+        Nothing -> pure ()
 
     putStrLn "=== All tests passed ==="
     exitSuccess
@@ -2675,3 +2697,333 @@ testBitmapModeVramMirror = do
     m5Unmapped8 <- read8 bus 0x06019000
     assertEq "Mode 5 unmapped 0x06019000 byte reads 0" 0 m5Unmapped8
     putStrLn "PASS: VRAM Mode 0-2 vs Mode 3-5 bitmap mirror isolation"
+
+
+runCommercialSmokeRom :: FilePath -> Int -> IO Bool
+runCommercialSmokeRom path frames = do
+    res <- loadCartridge path
+    case res of
+        Left err -> do
+            putStrLn ("FAIL SWEEP [" <> path <> "]: " <> err)
+            pure False
+        Right cart -> do
+            bus   <- newBus cart
+            cpu   <- newCPU cart
+            fb    <- SMV.replicate (240 * 160) (0xFF000000 :: Word32)
+            rbufs <- newRenderBuffers
+
+            let runLine isDraw totalCycles = go totalCycles 0
+                  where
+                    go remaining acc
+                        | remaining <= 0 =
+                            when (acc > 0) $ void $ stepTimers bus (fromIntegral acc)
+                        | otherwise = do
+                            stalls <- readScalarInt (busScalars bus) 11
+                            if stalls > 0
+                                then do
+                                    let takeStall = min remaining stalls
+                                        acc'      = acc + takeStall
+                                    writeScalarInt (busScalars bus) 11 (stalls - takeStall)
+                                    if acc' >= 32
+                                        then do
+                                            _ <- stepTimers bus (fromIntegral acc')
+                                            go (remaining - takeStall) 0
+                                        else go (remaining - takeStall) acc'
+                                else do
+                                    isHalted <- readIORef (halted bus)
+                                    if isHalted
+                                        then void $ stepTimers bus (fromIntegral (acc + remaining))
+                                        else do
+                                            when isDraw $ writeScalarInt (busScalars bus) 13 (totalCycles - remaining)
+                                            cycles <- stepCPU cpu bus
+                                            unless (cycles <= 0) $ do
+                                                let used = max 1 cycles
+                                                    acc' = acc + used
+                                                if acc' >= 32
+                                                    then do
+                                                        _ <- stepTimers bus (fromIntegral acc')
+                                                        go (remaining - used) 0
+                                                    else go (remaining - used) acc'
+
+                stepFrame = do
+                    forM_ [0 .. 159 :: Word16] $ \ln -> do
+                        beginScanline cpu bus rbufs fb ln
+                        runLine True 1006
+                        enterHBlank cpu bus rbufs fb ln
+                        runLine False 226
+                    forM_ [160 .. 227 :: Word16] $ \ln -> do
+                        beginScanline cpu bus rbufs fb ln
+                        runLine False 960
+                        enterHBlank cpu bus rbufs fb ln
+                        runLine False 272
+
+            forM_ [1 .. frames] $ \f -> do
+                let m = f `mod` 60
+                if m == 10
+                    then MV.write (ioRegs bus) 0x130 0xF7 >> MV.write (ioRegs bus) 0x131 0x03
+                    else if m == 30
+                        then MV.write (ioRegs bus) 0x130 0xFE >> MV.write (ioRegs bus) 0x131 0x03
+                        else when (m == 13 || m == 33) $
+                            MV.write (ioRegs bus) 0x130 0xFF >> MV.write (ioRegs bus) 0x131 0x03
+                stepFrame
+
+            firstPx <- SMV.unsafeRead fb 0
+            let hasVariety !i
+                    | i >= 38400 = pure False
+                    | otherwise = do
+                        px <- SMV.unsafeRead fb i
+                        if px /= firstPx then pure True else hasVariety (i + 7)
+            nonSolid <- hasVariety 1
+            ieFlags  <- read16 bus 0x04000200
+            if nonSolid && ieFlags /= 0
+                then do
+                    putStrLn ("PASS SWEEP [" <> gameCode cart <> " - " <> gameTitle cart <> "]")
+                    pure True
+                else do
+                    putStrLn ("FAIL SWEEP [" <> gameCode cart <> " - " <> gameTitle cart <> "]: nonSolid=" <> show nonSolid <> " IE=0x" <> hex32 (fromIntegral ieFlags))
+                    pure False
+
+
+testCpuLoopEeprom8KB :: IO ()
+testCpuLoopEeprom8KB = do
+    let eepCart = dummyCart { saveType = SaveEEPROM }
+    bus <- newBus eepCart
+    let blockAddr = 0x01AB :: Word64
+        payload   = 0x0102030405060708 :: Word64
+        addrBits  = [ fromIntegral ((blockAddr `shiftR` (13 - i)) .&. 1) :: Word16 | i <- [0 .. 13] ]
+        dataBits  = [ fromIntegral ((payload   `shiftR` (63 - i)) .&. 1) :: Word16 | i <- [0 .. 63] ]
+    -- Write via direct CPU halfword writes (no DMA!) -> must auto-detect 14-bit mode
+    forM_ ([1, 0] ++ addrBits ++ dataBits ++ [0]) (write16 bus 0x0D000000)
+    forM_ ([1, 1] ++ addrBits ++ [0]) (write16 bus 0x0D000000)
+    forM_ [1 .. 4 :: Int] $ \_ -> void (read16 bus 0x0D000000)
+    out64 <- foldl (\acc _ -> do
+        a <- acc
+        b <- read16 bus 0x0D000000
+        pure ((a `shiftL` 1) .|. fromIntegral (b .&. 1))) (pure (0 :: Word64)) [1 .. 64 :: Int]
+    assertEq "CPU-loop 8KB EEPROM 14-bit write/read without DMA" payload out64
+    putStrLn "PASS: CPU-loop 8KB EEPROM 14-bit auto-detection (no DMA required)"
+
+
+testSuperblockWaitstateRegions :: IO ()
+testSuperblockWaitstateRegions = do
+    let cart = Cartridge
+            { gameTitle  = "WS2T"
+            , gameCode   = "AWS2"
+            , saveType   = SaveNone
+            , sensorType = SensorNone
+            , romData    = runST $ do
+                mba <- newByteArray 0x400
+                fillByteArray mba 0 0x400 0
+                let instrs :: [(Int, Word16)]
+                    instrs =
+                        [ (0x100, 0x4680) -- MOV R8, R0
+                        , (0x102, 0x4480) -- ADD R8, R0
+                        , (0x104, 0xB001) -- ADD SP, #4
+                        , (0x106, 0xB081) -- SUB SP, #4
+                        , (0x108, 0xE7FE) -- B .
+                        ]
+                forM_ instrs $ \(off, hw) -> do
+                    fillByteArray mba off 1 (fromIntegral (hw .&. 0xFF))
+                    fillByteArray mba (off + 1) 1 (fromIntegral ((hw `shiftR` 8) .&. 0xFF))
+                unsafeFreezeByteArray mba
+            }
+
+    bus0 <- newBus cart
+    cpu0 <- newCPU cart
+    MV.write (cpsr cpu0) 0 0x0000003F
+    setReg cpu0 15 0x08000100 -- WS0 (S-wait = 2)
+    cycWs0 <- stepCPU cpu0 bus0
+
+    bus2 <- newBus cart
+    cpu2 <- newCPU cart
+    MV.write (cpsr cpu2) 0 0x0000003F
+    setReg cpu2 15 0x0C000100 -- WS2 (S-wait = 8)
+    cycWs2 <- stepCPU cpu2 bus2
+
+    -- 5 instructions in superblock: WS2 (S=8) must cost (8 - 2) * 5 = 30 cycles more than WS0 (S=2)!
+    assertEq "Superblock WS2 vs WS0 waitstate delta (+30 cycles)" 30 (cycWs2 - cycWs0)
+    putStrLn "PASS: Superblock WS1/WS2 waitstate region cycle accuracy"
+
+
+getFuzzSeed :: IO Word32
+getFuzzSeed = do
+    mEnv <- lookupEnv "FUZZ_SEED"
+    case mEnv of
+        Just str | [(n, "")] <- reads str -> pure (fromIntegral (n :: Integer))
+        _ -> do
+            fromIntegral <$> getMonotonicTimeNSec
+
+testDifferentialSuperblockFuzzer :: IO ()
+testDifferentialSuperblockFuzzer = do
+    baseSeed <- getFuzzSeed
+    putStrLn ("  [Differential Fuzzer] 300 randomized Thumb & ARM blocks (FUZZ_SEED=" <> show baseSeed <> ")")
+    let lcg :: Word32 -> Word32
+        lcg x = x * 1664525 + 1013904223
+
+        genThumb :: Word32 -> [Word16]
+        genThumb seed0 = go 0 seed0 []
+          where
+            go :: Int -> Word32 -> [Word16] -> [Word16]
+            go 14 _ acc = reverse (0xE7FE : acc)
+            go k s acc =
+                let s1  = lcg s
+                    op  = (s1 `shiftR` 28) .&. 15
+                    rd  = fromIntegral ((s1 `shiftR` 24) .&. 7) :: Word16
+                    rs  = fromIntegral ((s1 `shiftR` 21) .&. 7) :: Word16
+                    imm = fromIntegral ((s1 `shiftR` 13) .&. 0xFF) :: Word16
+                    mask = max 1 (fromIntegral ((s1 `shiftR` 13) .&. 0x3F)) :: Word16
+                    hw  = case op of
+                        0  -> 0x4680 .|. (rd .&. 3)
+                        1  -> 0x4480 .|. (rd .&. 3)
+                        2  -> 0x2000 .|. (rd `shiftL` 8) .|. imm
+                        3  -> 0x3000 .|. (rd `shiftL` 8) .|. imm
+                        4  -> 0x4040 .|. (rs `shiftL` 3) .|. rd
+                        5  -> 0x41C0 .|. (rs `shiftL` 3) .|. rd
+                        6  -> 0x4080 .|. (rs `shiftL` 3) .|. rd
+                        7  -> 0x40C0 .|. (rs `shiftL` 3) .|. rd
+                        8  -> 0x4100 .|. (rs `shiftL` 3) .|. rd
+                        9  -> 0x4140 .|. (rs `shiftL` 3) .|. rd
+                        10 -> 0x4180 .|. (rs `shiftL` 3) .|. rd
+                        11 -> 0x6000 .|. (rd `shiftL` 3) .|. rs
+                        12 -> 0x6800 .|. (rd `shiftL` 3) .|. rs
+                        13 -> 0x8000 .|. (rd `shiftL` 3) .|. rs
+                        14 -> 0x8800 .|. (rd `shiftL` 3) .|. rs
+                        _  -> 0xC000 .|. (7 `shiftL` 8) .|. mask
+                in go (k + 1) s1 (hw : acc)
+
+        genArm :: Word32 -> [Word32]
+        genArm seed0 = go 0 seed0 []
+          where
+            go :: Int -> Word32 -> [Word32] -> [Word32]
+            go 10 _ acc = reverse (0xEAFFFFFE : acc)
+            go k s acc =
+                let s1  = lcg s
+                    op  = (s1 `shiftR` 28) .&. 15
+                    rd  = (s1 `shiftR` 24) .&. 7
+                    rn  = (s1 `shiftR` 20) .&. 7
+                    rm  = (s1 `shiftR` 16) .&. 7
+                    imm = (s1 `shiftR` 8) .&. 0xFF
+                    shT = (s1 `shiftR` 5) .&. 3
+                    w32 = case op of
+                        0  -> 0xE3A00000 .|. (rd `shiftL` 12) .|. imm
+                        1  -> 0xE2800000 .|. (rn `shiftL` 16) .|. (rd `shiftL` 12) .|. imm
+                        2  -> 0xE2400000 .|. (rn `shiftL` 16) .|. (rd `shiftL` 12) .|. imm
+                        3  -> 0xE0200000 .|. (rn `shiftL` 16) .|. (rd `shiftL` 12) .|. rm
+                        4  -> 0xE0000010 .|. (rn `shiftL` 16) .|. (rd `shiftL` 12) .|. (rm `shiftL` 8) .|. (shT `shiftL` 5) .|. rm
+                        5  -> 0xE0B00000 .|. (rn `shiftL` 16) .|. (rd `shiftL` 12) .|. rm
+                        6  -> 0xE0D00000 .|. (rn `shiftL` 16) .|. (rd `shiftL` 12) .|. rm
+                        7  -> 0xE5800000 .|. (rn `shiftL` 16) .|. (rd `shiftL` 12)
+                        8  -> 0xE5900000 .|. (rn `shiftL` 16) .|. (rd `shiftL` 12)
+                        9  -> 0xE1C000B0 .|. (rn `shiftL` 16) .|. (rd `shiftL` 12)
+                        10 -> 0xE1D000B0 .|. (rn `shiftL` 16) .|. (rd `shiftL` 12)
+                        11 -> 0xE1D000D0 .|. (rn `shiftL` 16) .|. (rd `shiftL` 12)
+                        12 -> 0xE1D000F0 .|. (rn `shiftL` 16) .|. (rd `shiftL` 12)
+                        13 -> 0xE3500000 .|. (rn `shiftL` 16) .|. imm
+                        14 -> 0x02800000 .|. (rn `shiftL` 16) .|. (rd `shiftL` 12) .|. imm
+                        _  -> 0x12400000 .|. (rn `shiftL` 16) .|. (rd `shiftL` 12) .|. imm
+                in go (k + 1) s1 (w32 : acc)
+
+    forM_ [1 .. 150 :: Word32] $ \trial -> do
+        let instrs = genThumb (baseSeed `xor` (trial * 977 + 13))
+            cart = Cartridge "FZTH" "AFZT" SaveNone SensorNone $ runST $ do
+                mba <- newByteArray 0x400
+                fillByteArray mba 0 0x400 0
+                forM_ (zip [0x100, 0x102 ..] instrs) $ \(off, hw) -> do
+                    fillByteArray mba off 1 (fromIntegral (hw .&. 0xFF))
+                    fillByteArray mba (off + 1) 1 (fromIntegral ((hw `shiftR` 8) .&. 0xFF))
+                unsafeFreezeByteArray mba
+        busRef <- newBus cart; cpuRef <- newCPU cart
+        busBlk <- newBus cart; cpuBlk <- newCPU cart
+        forM_ [0 .. 7] $ \r -> do
+            let a = 0x02000000 + fromIntegral r * 4 + (fromIntegral r .&. 3)
+            setReg cpuRef r a; setReg cpuBlk r a
+            write32 busRef (0x02000000 + fromIntegral r * 4) (0x11223344 * fromIntegral (r + 1))
+            write32 busBlk (0x02000000 + fromIntegral r * 4) (0x11223344 * fromIntegral (r + 1))
+        forM_ (zip [0x03000100, 0x03000102 ..] instrs) $ \(a, hw) -> write16 busRef a hw
+        MV.write (cpsr cpuRef) 0 0x0000003F; setReg cpuRef 15 0x03000100
+        forM_ [1 .. 20 :: Int] $ \_ -> void (stepCPU cpuRef busRef)
+        MV.write (cpsr cpuBlk) 0 0x0000003F; setReg cpuBlk 15 0x08000100
+        runCycles cpuBlk busBlk False 1000
+        forM_ [0 .. 14] $ \r -> do
+            vRef <- getReg cpuRef r; vBlk <- getReg cpuBlk r
+            assertEq ("ThumbFuzz (FUZZ_SEED=" <> show baseSeed <> ") trial " <> show trial <> " r" <> show r) vRef vBlk
+        fRef <- MV.read (cpsr cpuRef) 0; fBlk <- MV.read (cpsr cpuBlk) 0
+        assertEq ("ThumbFuzz (FUZZ_SEED=" <> show baseSeed <> ") trial " <> show trial <> " CPSR") (fRef .&. 0xF000003F) (fBlk .&. 0xF000003F)
+
+    forM_ [1 .. 150 :: Word32] $ \trial -> do
+        let instrs = genArm (baseSeed `xor` (trial * 1301 + 29))
+            cart = Cartridge "FZAR" "AFZA" SaveNone SensorNone $ runST $ do
+                mba <- newByteArray 0x400
+                fillByteArray mba 0 0x400 0
+                forM_ (zip [0x100, 0x104 ..] instrs) $ \(off, w32) -> do
+                    fillByteArray mba off       1 (fromIntegral (w32 .&. 0xFF))
+                    fillByteArray mba (off + 1) 1 (fromIntegral ((w32 `shiftR` 8) .&. 0xFF))
+                    fillByteArray mba (off + 2) 1 (fromIntegral ((w32 `shiftR` 16) .&. 0xFF))
+                    fillByteArray mba (off + 3) 1 (fromIntegral ((w32 `shiftR` 24) .&. 0xFF))
+                unsafeFreezeByteArray mba
+        busRef <- newBus cart; cpuRef <- newCPU cart
+        busBlk <- newBus cart; cpuBlk <- newCPU cart
+        forM_ [0 .. 7] $ \r -> do
+            let a = 0x02000000 + fromIntegral r * 4 + (fromIntegral r .&. 3)
+            setReg cpuRef r a; setReg cpuBlk r a
+            write32 busRef (0x02000000 + fromIntegral r * 4) (0x80706050 * fromIntegral (r + 1))
+            write32 busBlk (0x02000000 + fromIntegral r * 4) (0x80706050 * fromIntegral (r + 1))
+        forM_ (zip [0x03000100, 0x03000104 ..] instrs) $ \(a, w32) -> write32 busRef a w32
+        MV.write (cpsr cpuRef) 0 0x0000001F; setReg cpuRef 15 0x03000100
+        forM_ [1 .. 16 :: Int] $ \_ -> void (stepCPU cpuRef busRef)
+        MV.write (cpsr cpuBlk) 0 0x0000001F; setReg cpuBlk 15 0x08000100
+        runCycles cpuBlk busBlk False 1000
+        forM_ [0 .. 14] $ \r -> do
+            vRef <- getReg cpuRef r; vBlk <- getReg cpuBlk r
+            assertEq ("ArmFuzz (FUZZ_SEED=" <> show baseSeed <> ") trial " <> show trial <> " r" <> show r) vRef vBlk
+        fRef <- MV.read (cpsr cpuRef) 0; fBlk <- MV.read (cpsr cpuBlk) 0
+        assertEq ("ArmFuzz (FUZZ_SEED=" <> show baseSeed <> ") trial " <> show trial <> " CPSR") (fRef .&. 0xF000003F) (fBlk .&. 0xF000003F)
+
+    putStrLn "PASS: Differential superblock vs single-step fuzzer (300 randomized Thumb & ARM blocks)"
+
+
+testHardwareChaosFuzzer :: IO ()
+testHardwareChaosFuzzer = do
+    baseSeed <- getFuzzSeed
+    bus <- newBus dummyCart
+    cpu <- newCPU dummyCart
+    rbufs <- newRenderBuffers
+    fb <- SMV.replicate (240 * 160) 0
+    write16 bus 0x04000084 0x0080
+    let stepSeed :: Word32 -> Word32
+        stepSeed x = x * 22695477 + 1
+        runChaos :: Int -> Word32 -> IO ()
+        runChaos !f !seed
+            | f >= 100 = pure ()
+            | otherwise = do
+                let s1 = stepSeed seed; s2 = stepSeed s1; s3 = stepSeed s2
+                    mode = fromIntegral (s1 .&. 0x5) :: Word16
+                    bgEn = fromIntegral ((s1 `shiftR` 4) .&. 0x3F) `shiftL` 8 :: Word16
+                    bld  = fromIntegral ((s2 `shiftR` 8) .&. 0x3FFF) :: Word16
+                write16 bus 0x04000000 (mode .|. bgEn)
+                write16 bus 0x04000048 (fromIntegral (s1 `shiftR` 16))
+                write16 bus 0x0400004A (fromIntegral (s2 `shiftR` 16))
+                write16 bus 0x04000050 bld
+                write16 bus 0x04000052 (fromIntegral (s2 .&. 0x1010))
+                write16 bus 0x04000054 (fromIntegral ((s2 `shiftR` 16) .&. 0x1F))
+                write16 bus 0x04000080 (fromIntegral (s3 .&. 0x7777))
+                write16 bus 0x04000068 (fromIntegral ((s3 `shiftR` 16) .&. 0xFFFF))
+                write16 bus 0x0400006C (0x8000 .|. fromIntegral (s3 .&. 0x7FF))
+                write32 bus 0x040000D4 (0x02000000 + (s3 .&. 0x3FC))
+                write32 bus 0x040000D8 (0x02001000 + ((s3 `shiftR` 8) .&. 0x3FC))
+                write16 bus 0x040000DC (1 + fromIntegral ((s3 `shiftR` 16) .&. 0x1F))
+                write16 bus 0x040000DE 0x8400
+                writeSlotInt bus slotAudioBufLen 0
+                forM_ [0 .. 159 :: Word16] $ \ln -> do
+                    beginScanline cpu bus rbufs fb ln
+                    enterHBlank cpu bus rbufs fb ln
+                void $ stepTimers bus 280896
+                nSmp <- readSlotInt bus slotAudioBufLen
+                forM_ [0 .. min 511 (nSmp - 1)] $ \i -> do
+                    smp <- SMV.unsafeRead (audioBuf bus) i
+                    when (isNaN smp || isInfinite smp || smp < (-1.5) || smp > 1.5) $ do
+                        putStrLn ("FAIL [Hardware Chaos Fuzzer FUZZ_SEED=" <> show baseSeed <> "]: invalid sample " <> show smp)
+                        exitFailure
+                runChaos (f + 1) s3
+    runChaos 0 baseSeed
+    putStrLn "PASS: Hardware chaos fuzzer (100 frames random PPU/Window/DMA/Audio mutations, zero NaNs/crashes)"

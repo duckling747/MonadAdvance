@@ -422,6 +422,7 @@ stepCPURegs cpu bus !_isDraw !pcIn !flagsIn = do
 compileThumbBlock :: Bus -> Word32 -> BlockFn
 compileThumbBlock bus !startPc =
     let !baseOff = fromIntegral (startPc .&. 0x01FFFFFE) :: Int
+        !wsIdx = (fromIntegral ((startPc `shiftR` 24) .&. 7) :: Int) + 8
         !maxInstrs = min 16 ((0x100 - fromIntegral (startPc .&. 0xFF)) `shiftR` 1)
         build !k !curPc !off !accBaseCyc
             | k >= maxInstrs = finalize curPc accBaseCyc k
@@ -438,10 +439,19 @@ compileThumbBlock bus !startPc =
                             executeAluFast cpu curPc fl True op rd lhs rhs
                             rest cpu b fl
                     LoadStore load w rn rd offOp pre add wb | rd /= 15 ->
-                        let !rest = build (k + 1) nextPc nextOff (accBaseCyc + c)
+                        let !totBase = accBaseCyc + c
                         in \cpu b fl -> do
+                            let !ps = pipeState cpu
+                            MV.unsafeWrite ps 0 curPc
+                            MV.unsafeWrite ps 2 1
+                            MV.unsafeWrite ps 3 1
+                            MV.unsafeWrite ps 4 nextPc
+                            let !p16 = rdRom16 (rom b) (fromIntegral ((curPc + 4) .&. 0x01FFFFFE))
+                                !op32 = (fromIntegral p16 .|. (fromIntegral p16 `shiftL` 16)) :: Word32
+                            writeScalarW64 (busScalars b) 20 (fromIntegral op32)
                             _ <- executeLoadStore cpu b curPc fl True load w rn rd offOp pre add wb
-                            rest cpu b fl
+                            sW <- MV.unsafeRead (waitStates b) wsIdx
+                            pure (max 1 (totBase + sW * (k + 1) + 2))
                     AddSP isSub amt ->
                         let !rest = build (k + 1) nextPc nextOff (accBaseCyc + c)
                         in \cpu b fl -> do
@@ -466,7 +476,7 @@ compileThumbBlock bus !startPc =
                             ok <- executeInstruction cpu b curPc fl True inst
                             if ok
                                 then do
-                                    sW <- MV.unsafeRead (waitStates b) 8
+                                    sW <- MV.unsafeRead (waitStates b) wsIdx
                                     let !fw = sW * (k + 1) + 2
                                     pure (max 1 (totBase + fw))
                                 else pure 0
@@ -478,7 +488,7 @@ compileThumbBlock bus !startPc =
                 MV.unsafeWrite ps 3 1
                 MV.unsafeWrite ps 4 endPc
                 setReg cpu 15 endPc
-                sW <- MV.unsafeRead (waitStates b) 8
+                sW <- MV.unsafeRead (waitStates b) wsIdx
                 pure (max 1 (totBase + sW * k + 2))
     in if maxInstrs <= 0
         then \cpu b fl -> stepSingleInstr cpu b startPc fl True 2 (fromIntegral (startPc `shiftR` 24))
@@ -487,6 +497,7 @@ compileThumbBlock bus !startPc =
 compileArmBlock :: Bus -> Word32 -> BlockFn
 compileArmBlock bus !startPc =
     let !baseOff = fromIntegral (startPc .&. 0x01FFFFFC) :: Int
+        !wsIdx = (fromIntegral ((startPc `shiftR` 24) .&. 7) :: Int) + 8
         !maxInstrs = min 12 ((0x100 - fromIntegral (startPc .&. 0xFF)) `shiftR` 2)
         build !k !curPc !off !accBaseCyc
             | k >= maxInstrs = finalize curPc accBaseCyc k
@@ -504,10 +515,18 @@ compileArmBlock bus !startPc =
                             executeAluFast cpu curPc fl False op rd lhs rhs
                             rest cpu b fl
                     (CondAL, LoadStore load w rn rd offOp pre add wb) | rd /= 15 ->
-                        let !rest = build (k + 1) nextPc nextOff (accBaseCyc + c)
+                        let !totBase = accBaseCyc + c
                         in \cpu b fl -> do
+                            let !ps = pipeState cpu
+                            MV.unsafeWrite ps 0 curPc
+                            MV.unsafeWrite ps 2 1
+                            MV.unsafeWrite ps 3 0
+                            MV.unsafeWrite ps 4 nextPc
+                            let !p32 = rdRom32 (rom b) (fromIntegral ((curPc + 8) .&. 0x01FFFFFC))
+                            writeScalarW64 (busScalars b) 20 (fromIntegral p32)
                             _ <- executeLoadStore cpu b curPc fl False load w rn rd offOp pre add wb
-                            rest cpu b fl
+                            sW <- MV.unsafeRead (waitStates b) wsIdx
+                            pure (max 1 (totBase + sW * 2 * (k + 1) + 2))
                     _ ->
                         let !totBase = accBaseCyc + c
                         in \cpu b fl -> do
@@ -521,12 +540,12 @@ compileArmBlock bus !startPc =
                                     ok <- executeInstruction cpu b curPc fl False inst
                                     if ok
                                         then do
-                                            sW <- MV.unsafeRead (waitStates b) 8
+                                            sW <- MV.unsafeRead (waitStates b) wsIdx
                                             pure (max 1 (totBase + sW * 2 * (k + 1) + 2))
                                         else pure 0
                                 else do
                                     setReg cpu 15 nextPc
-                                    sW <- MV.unsafeRead (waitStates b) 8
+                                    sW <- MV.unsafeRead (waitStates b) wsIdx
                                     pure (max 1 (accBaseCyc + 1 + sW * 2 * (k + 1) + 2))
         finalize !endPc !totBase !k =
             \cpu b _fl -> do
@@ -536,7 +555,7 @@ compileArmBlock bus !startPc =
                 MV.unsafeWrite ps 3 0
                 MV.unsafeWrite ps 4 endPc
                 setReg cpu 15 endPc
-                sW <- MV.unsafeRead (waitStates b) 8
+                sW <- MV.unsafeRead (waitStates b) wsIdx
                 pure (max 1 (totBase + sW * 2 * k + 2))
     in if maxInstrs <= 0
         then \cpu b fl -> stepSingleInstr cpu b startPc fl False 4 (fromIntegral (startPc `shiftR` 24))
@@ -1262,7 +1281,10 @@ executeSwi cpu bus pc instrLen num = do
                     setReg cpu 0 (fromIntegral quotient)
                     setReg cpu 1 (fromIntegral remainder)
                     setReg cpu 3 (fromIntegral (abs quotient))
-                else pure ()
+                else do
+                    setReg cpu 0 0
+                    setReg cpu 1 (fromIntegral numerator)
+                    setReg cpu 3 0
             setReg cpu 15 nextPc
 
         -- DivArm

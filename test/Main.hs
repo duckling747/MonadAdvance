@@ -40,7 +40,11 @@ import Memory.Bus
     , writeSlotInt
     )
 import PPU.PPU (beginScanline, enterHBlank)
-import PPU.Render (newRenderBuffers, renderScanline, renderScanlineRange)
+import PPU.Render (RenderBuffers(..), newRenderBuffers, renderScanline, renderScanlineRange)
+import Data.Vector.Unboxed qualified as UV
+import Data.Bits (complement)
+import Data.Int (Int16)
+import Data.List (intercalate)
 import System.Directory (doesDirectoryExist, listDirectory)
 import GHC.Clock (getMonotonicTimeNSec)
 import Data.Bits (xor)
@@ -216,6 +220,19 @@ runHeadlessRom path frames = do
 
 main :: IO ()
 main = do
+    mOracleRom <- lookupEnv "ORACLE_ROM"
+    case mOracleRom of
+        Just romPath -> do
+            framesStr <- lookupEnv "ORACLE_FRAMES"
+            outEnv    <- lookupEnv "ORACLE_OUT"
+            inpEnv    <- lookupEnv "ORACLE_INPUTS"
+            bisectStr <- lookupEnv "ORACLE_BISECT_FRAME"
+            let frames      = maybe 180 read framesStr
+                outPath     = maybe "/tmp/ma_trace.json" id outEnv
+                bisectFrame = fmap read bisectStr
+            runOracleTrace romPath frames (parseInputs inpEnv) bisectFrame outPath
+            exitSuccess
+        Nothing -> pure ()
     putStrLn "=== Running MonadAdvance Hardware Test Suite ==="
     testBarrelShifter
     testBusAndOpenBus
@@ -3848,3 +3865,172 @@ testBitmapModeIgnoresLowObjTiles = do
     renderScanline bus rbufs fb 0
     assertEq "Bitmap Mode 4 ignores OBJ tile < 512" 0xFF000000 =<< SMV.unsafeRead fb 0
     putStrLn "PASS: Bitmap Modes 3-5 ignore OBJ tiles 0..511"
+
+-- ============================================================================
+-- Headless Stage-1 Hardware Oracle & Sub-Frame Bisection Runner
+-- ============================================================================
+
+{-# NOINLINE crc32Table #-}
+crc32Table :: UV.Vector Word32
+crc32Table = UV.generate 256 $ \i ->
+    let step c = if (c .&. 1) /= 0 then 0xEDB88320 `xor` (c `shiftR` 1) else c `shiftR` 1
+    in iterate step (fromIntegral i) !! 8
+
+crc32Step :: Word32 -> Word8 -> Word32
+crc32Step crc b =
+    let idx = fromIntegral ((crc `xor` fromIntegral b) .&. 0xFF)
+    in (crc `shiftR` 8) `xor` UV.unsafeIndex crc32Table idx
+
+crc32RawVideo :: SMV.IOVector Word16 -> IO Word32
+crc32RawVideo vec = go 0 0xFFFFFFFF
+  where
+    n = SMV.length vec
+    go !i !c
+        | i >= n = pure (complement c)
+        | otherwise = do
+            w <- SMV.unsafeRead vec i
+            let !c1 = crc32Step c  (fromIntegral (w .&. 0xFF))
+                !c2 = crc32Step c1 (fromIntegral ((w `shiftR` 8) .&. 0xFF))
+            go (i + 1) c2
+
+crc32RawAudio :: SMV.IOVector Int16 -> Int -> IO Word32
+crc32RawAudio vec count = go 0 0xFFFFFFFF
+  where
+    n = min count (SMV.length vec)
+    go !i !c
+        | i >= n = pure (complement c)
+        | otherwise = do
+            s <- SMV.unsafeRead vec i
+            let w = fromIntegral s :: Word16
+                !c1 = crc32Step c  (fromIntegral (w .&. 0xFF))
+                !c2 = crc32Step c1 (fromIntegral ((w `shiftR` 8) .&. 0xFF))
+            go (i + 1) c2
+
+parseInputs :: Maybe String -> [(Int, Word16)]
+parseInputs Nothing = []
+parseInputs (Just s) =
+    [ (read fStr, read ("0x" <> maskStr))
+    | part <- splitComma s
+    , let (fStr, rest) = break (== ':') part
+    , not (null rest)
+    , let maskStr = drop 1 rest
+    ]
+  where
+    splitComma [] = []
+    splitComma xs = let (a, b) = break (== ',') xs in a : case b of { [] -> []; (_:ys) -> splitComma ys }
+
+runOracleTrace :: FilePath -> Int -> [(Int, Word16)] -> Maybe Int -> FilePath -> IO ()
+runOracleTrace path frames inputs mBisectFrame outPath = do
+    res <- loadCartridge path
+    case res of
+        Left err -> putStrLn ("ORACLE LOAD ERROR: " <> err) >> exitFailure
+        Right cart -> do
+            bus   <- newBus cart
+            cpu   <- newCPU cart
+            fb    <- SMV.replicate (240 * 160) (0xFF000000 :: Word32)
+            rbufs <- newRenderBuffers
+
+            let runLine isDraw totalCycles = go totalCycles 0
+                  where
+                    go remaining acc
+                        | remaining <= 0 =
+                            when (acc > 0) $ void $ stepTimers bus (fromIntegral acc)
+                        | otherwise = do
+                            stalls <- readScalarInt (busScalars bus) 11
+                            if stalls > 0
+                                then do
+                                    let takeStall = min remaining stalls
+                                        acc'      = acc + takeStall
+                                    writeScalarInt (busScalars bus) 11 (stalls - takeStall)
+                                    if acc' >= 32
+                                        then stepTimers bus (fromIntegral acc') >> go (remaining - takeStall) 0
+                                        else go (remaining - takeStall) acc'
+                                else do
+                                    isHalted <- readIORef (halted bus)
+                                    if isHalted
+                                        then void $ stepTimers bus (fromIntegral (acc + remaining))
+                                        else do
+                                            when isDraw $ writeScalarInt (busScalars bus) 13 (totalCycles - remaining)
+                                            cycles <- stepCPU cpu bus
+                                            unless (cycles <= 0) $ do
+                                                let used = max 1 cycles
+                                                    acc' = acc + used
+                                                if acc' >= 32
+                                                    then stepTimers bus (fromIntegral acc') >> go (remaining - used) 0
+                                                    else go (remaining - used) acc'
+
+                stepFrame = do
+                    writeSlotInt bus slotAudioBufLen 0
+                    forM_ [0 .. 159 :: Word16] $ \ln -> do
+                        beginScanline cpu bus rbufs fb ln
+                        runLine True 1006
+                        enterHBlank cpu bus rbufs fb ln
+                        runLine False 226
+                    forM_ [160 .. 227 :: Word16] $ \ln -> do
+                        beginScanline cpu bus rbufs fb ln
+                        runLine False 960
+                        enterHBlank cpu bus rbufs fb ln
+                        runLine False 272
+
+                heldMask f = foldl (\acc (sf, m) -> if f >= sf && f < sf + 4 then m else acc) 0 inputs
+
+                applyKeys f = do
+                    let pressed = heldMask f
+                        keyReg  = 0x03FF `xor` (pressed .&. 0x03FF)
+                    MV.write (ioRegs bus) 0x130 (fromIntegral (keyReg .&. 0xFF))
+                    MV.write (ioRegs bus) 0x131 (fromIntegral ((keyReg `shiftR` 8) .&. 0xFF))
+
+                snapState tag = do
+                    regs <- mapM (getReg cpu) [0 .. 15]
+                    cpsrVal <- MV.read (cpsr cpu) 0
+                    dcnt  <- read16 bus 0x04000000
+                    dstat <- read16 bus 0x04000004
+                    ieV   <- read16 bus 0x04000200
+                    ifV   <- read16 bus 0x04000202
+                    imeV  <- read16 bus 0x04000208
+                    let regsJson = "[" <> intercalate "," (map (\r -> "\"" <> hex32 r <> "\"") regs) <> "]"
+                    pure $ tag
+                        <> ",\"pc\":\"" <> hex32 (regs !! 15) <> "\""
+                        <> ",\"cpsr\":\"" <> hex32 cpsrVal <> "\""
+                        <> ",\"dispcnt\":\"" <> hex32 (fromIntegral dcnt) <> "\""
+                        <> ",\"dispstat\":\"" <> hex32 (fromIntegral dstat) <> "\""
+                        <> ",\"ie\":\"" <> hex32 (fromIntegral ieV) <> "\""
+                        <> ",\"if\":\"" <> hex32 (fromIntegral ifV) <> "\""
+                        <> ",\"ime\":\"" <> hex32 (fromIntegral imeV) <> "\""
+                        <> ",\"regs\":" <> regsJson
+
+            records <- case mBisectFrame of
+                Just targetF -> do
+                    forM_ [0 .. targetF - 1] $ \f -> applyKeys f >> stepFrame
+                    applyKeys targetF
+                    writeSlotInt bus slotAudioBufLen 0
+                    mapM (\ln -> do
+                        if ln < 160
+                            then do
+                                beginScanline cpu bus rbufs fb ln
+                                runLine True 1006
+                                enterHBlank cpu bus rbufs fb ln
+                                runLine False 226
+                            else do
+                                beginScanline cpu bus rbufs fb ln
+                                runLine False 960
+                                enterHBlank cpu bus rbufs fb ln
+                                runLine False 272
+                        s <- snapState ("  {\"ly\":" <> show ln)
+                        pure (s <> "}")
+                        ) [0 .. 227 :: Word16]
+                Nothing -> mapM (\f -> do
+                    applyKeys f
+                    stepFrame
+                    vCrc <- crc32RawVideo (rbRawFb rbufs)
+                    aLen <- readSlotInt bus slotAudioBufLen
+                    aCrc <- crc32RawAudio (rawAudioBuf bus) aLen
+                    s <- snapState ("  {\"frame\":" <> show f
+                        <> ",\"vid_crc32\":\"" <> hex32 vCrc <> "\""
+                        <> ",\"aud_crc32\":\"" <> hex32 aCrc <> "\""
+                        <> ",\"aud_samples\":" <> show aLen)
+                    pure (s <> "}")
+                    ) [0 .. frames - 1]
+
+            writeFile outPath ("[\n" <> intercalate ",\n" records <> "\n]\n")
+            putStrLn ("ORACLE: wrote " <> show (length records) <> " records to " <> outPath)

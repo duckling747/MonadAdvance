@@ -8,3 +8,4 @@
 dist-win/
 dist-mac/
 comroms/
+**/__pycache__

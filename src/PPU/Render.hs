@@ -3,7 +3,7 @@
 {-# LANGUAGE RecordWildCards #-}
 
 module PPU.Render
-    ( RenderBuffers
+    ( RenderBuffers(..)
     , newRenderBuffers
     , renderScanline
     , renderScanlineRange
@@ -30,6 +30,7 @@ data RenderBuffers = RenderBuffers
     , rbObjSemi   :: {-# UNPACK #-} !(IOVector Word8)
     , rbObjWin    :: {-# UNPACK #-} !(IOVector Word8)
     , rbWinMask   :: {-# UNPACK #-} !(IOVector Word8)
+    , rbRawFb     :: {-# UNPACK #-} !(SMV.IOVector Word16)
     }
 
 emptyBgPacked :: Word32
@@ -45,6 +46,7 @@ newRenderBuffers = RenderBuffers
     <*> MV.replicate 240 0
     <*> MV.replicate 240 0
     <*> MV.replicate 240 0x3F
+    <*> SMV.replicate (240 * 160) 0
 
 -- | Precomputed 32,768-entry OKLab cone-response LUT (O(1) per pixel, zero runtime pow).
 {-# NOINLINE oklabLut #-}
@@ -119,7 +121,9 @@ renderScanlineRange bus RenderBuffers{..} fb y xStart xEnd =
         dispcnt <- readIo16 bus 0x00
         let rowBase = y * 240
         if testBit dispcnt 7
-            then forM_ [xStart .. xEnd - 1] $ \x -> SMV.write fb (rowBase + x) 0xFFFFFFFF
+            then forM_ [xStart .. xEnd - 1] $ \x -> do
+                SMV.write fb (rowBase + x) 0xFFFFFFFF
+                SMV.write rbRawFb (rowBase + x) 0x7FFF
         else do
             backdrop <- (.&. 0x7FFF) <$> readPal16 bus 0
             let !hasObjOrWin = testBit dispcnt 12 || testBit dispcnt 15
@@ -206,6 +210,7 @@ renderScanlineRange bus RenderBuffers{..} fb y xStart xEnd =
                         !tp3 = if win2 then pr2 else tp2; !topC3 = if win2 then c2 else topC2
                         !blended = if pr3 < tp3 then c3 else topC3
                         !argb = if blended == prevBgr then prevArgb else bgr555ToArgb blended
+                    SMV.unsafeWrite rbRawFb (rowBase + x) (blended .&. 0x7FFF)
                     SMV.unsafeWrite fb (rowBase + x) argb
                     goCompOpaqueNoWin (x + 1) blended argb
                 goCompFull !x !prevBgr !prevArgb
@@ -250,6 +255,7 @@ renderScanlineRange bus RenderBuffers{..} fb y xStart xEnd =
                             | testBit m 5 && (bldMode == 2 || bldMode == 3) && evy > 0 && testBit bldcnt topBit = applyFade (bldMode == 2) evy topC
                             | otherwise = topC
                     let !argb = if blended == prevBgr then prevArgb else bgr555ToArgb blended
+                    SMV.unsafeWrite rbRawFb (rowBase + x) (blended .&. 0x7FFF)
                     SMV.unsafeWrite fb (rowBase + x) argb
                     goCompFull (x + 1) blended argb
             if not hasWin && not enObj && bldMode == 0
@@ -260,6 +266,9 @@ renderScanlineRange bus RenderBuffers{..} fb y xStart xEnd =
                 let pairStart = (xStart + 1) .&. complement 1; pairEnd = xEnd .&. complement 1
                     swapPair px | px >= pairEnd = pure () | otherwise = do
                         c0 <- SMV.unsafeRead fb (rowBase + px); c1 <- SMV.unsafeRead fb (rowBase + px + 1)
+                        r0 <- SMV.unsafeRead rbRawFb (rowBase + px); r1 <- SMV.unsafeRead rbRawFb (rowBase + px + 1)
+                        SMV.unsafeWrite rbRawFb (rowBase + px) ((r0 .&. complement 0x03E0) .|. (r1 .&. 0x03E0))
+                        SMV.unsafeWrite rbRawFb (rowBase + px + 1) ((r1 .&. complement 0x03E0) .|. (r0 .&. 0x03E0))
                         SMV.unsafeWrite fb (rowBase + px) ((c0 .&. complement 0x0000FF00) .|. (c1 .&. 0x0000FF00))
                         SMV.unsafeWrite fb (rowBase + px + 1) ((c1 .&. complement 0x0000FF00) .|. (c0 .&. 0x0000FF00))
                         swapPair (px + 2)

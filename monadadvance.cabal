@@ -64,9 +64,14 @@ library
     import:           warnings
     exposed-modules:
         Cartridge
+        Memory.Types
+        Memory.Save
+        Memory.DMA
+        Audio.Mixer
         Memory.Bus
         CPU.Arm
         CPU.Core
+        CPU.SWI
         CPU.ALU
         CPU.Thumb
         CPU.Instruction

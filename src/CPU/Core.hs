@@ -308,12 +308,18 @@ finishStepCycles bus ps region fetchWait !baseCyc = do
 
 runCycles :: CPU -> Bus -> Bool -> Int -> IO ()
 runCycles cpu bus !isDraw !totalCycles = do
-    pc0    <- getReg cpu 15
-    flags0 <- MV.unsafeRead (cpsr cpu) 0
-    go totalCycles 0 pc0 flags0
+    deficit <- readScalarInt (busScalars bus) 14
+    let !budget = totalCycles - deficit
+    if budget <= 0
+        then writeScalarInt (busScalars bus) 14 (negate budget)
+        else do
+            pc0    <- getReg cpu 15
+            flags0 <- MV.unsafeRead (cpsr cpu) 0
+            go budget 0 pc0 flags0
   where
     go !remaining !acc !pc !flags
-        | remaining <= 0 =
+        | remaining <= 0 = do
+            writeScalarInt (busScalars bus) 14 (negate remaining)
             when (acc > 0) $ do
                 _ <- stepTimers bus (fromIntegral acc)
                 pure ()

@@ -286,3 +286,43 @@ runAllFuzzOracleTests = do
     testOracleCommercialRom2
     testOracleCommercialRom3
     testOracleCommercialRom4
+    testOracleAudioZeldaMinishCap
+
+testOracleAudioZeldaMinishCap :: IO ()
+testOracleAudioZeldaMinishCap = do
+    exists <- doesFileExist "comroms/Legend of Zelda, The - The Minish Cap (USA).gba"
+    if not exists
+        then putStrLn "SKIP: testOracleAudioZeldaMinishCap (Legend of Zelda, The - The Minish Cap (USA).gba not present)"
+        else do
+            Right cart <- loadCartridge "comroms/Legend of Zelda, The - The Minish Cap (USA).gba"
+            bus <- newBus cart
+            cpu <- newCPU cart
+            rbufs <- newRenderBuffers
+            fb <- SMV.replicate (240 * 160) 0
+            perFrame <- mapM (\_ -> do
+                writeSlotInt bus slotAudioBufLen 0
+                forM_ [0 .. 159 :: Word16] $ \ln -> beginScanline cpu bus rbufs fb ln >> runCycles cpu bus True 1006 >> enterHBlank cpu bus rbufs fb ln >> runCycles cpu bus False 226
+                forM_ [160 .. 227 :: Word16] $ \ln -> beginScanline cpu bus rbufs fb ln >> runCycles cpu bus False 960 >> enterHBlank cpu bus rbufs fb ln >> runCycles cpu bus False 272
+                aLen <- readSlotInt bus slotAudioBufLen
+                rL <- mapM (SMV.read (rawAudioBuf bus)) [0, 2 .. max 0 (aLen - 2)]
+                pL <- mapM (SMV.read (audioBuf bus)) [0, 2 .. max 0 (aLen - 2)]
+                let pI16 = map (\x -> round (max (-1.0) (min 1.0 x) * 32767.0) :: Int) pL
+                pure (aLen `div` 2, map fromIntegral rL :: [Int], pI16)
+                ) [0 .. 599 :: Int]
+            let totalStereo = sum [ n | (n, _, _) <- perFrame ]
+                rawStream   = concat [ r | (_, r, _) <- perFrame ]
+                haasStream  = concat [ p | (_, _, p) <- perFrame ]
+                countImp xs = length [ () | (a, b, c) <- zip3 xs (drop 1 xs) (drop 2 xs), abs (c - 2 * b + a) > 6000 ]
+                rawImp      = countImp rawStream
+                haasImp     = countImp haasStream
+                activeCount = length [ x | x <- drop (260 * 802) rawStream, abs x > 500 ]
+            unless (abs (totalStereo - 481775) <= 2) $ do
+                putStrLn ("FAIL [testOracleAudioZeldaMinishCap]: 600-frame stereo sample count mismatch (got " <> show totalStereo <> " vs expected 481775)")
+                exitFailure
+            unless (rawImp < 10 && haasImp < 10) $ do
+                putStrLn ("FAIL [testOracleAudioZeldaMinishCap]: periodic audio pops detected (rawImp=" <> show rawImp <> ", haasImp=" <> show haasImp <> ")")
+                exitFailure
+            unless (activeCount > 10000) $ do
+                putStrLn ("FAIL [testOracleAudioZeldaMinishCap]: expected active game music in frames 260..599 (activeCount=" <> show activeCount <> ")")
+                exitFailure
+            putStrLn ("PASS: testOracleAudioZeldaMinishCap (600 frames = " <> show totalStereo <> " stereo samples matching mGBA, rawImp=" <> show rawImp <> ", haasImp=" <> show haasImp <> ")")

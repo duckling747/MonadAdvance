@@ -518,11 +518,9 @@ write8 bus@Bus{..} addr val = case addr `shiftR` 24 of
             old <- MV.read ioRegs 0xC7
             MV.write ioRegs 0xC7 val
             let rising = not (testBit old 7) && testBit val 7
-                isFifo = testBit val 7 && ((val `shiftR` 4) .&. 3) == 3
-            when isFifo $ do
-                when rising $ read32 bus 0x040000BC >>= writeSlotW32 bus slotDma1Src
-                DMA.serviceFifoDrq (dmaOps bus) bus 1
-            when rising $ DMA.runDmaIfTriggered (dmaOps bus) bus 1
+            when rising $ do
+                read32 bus 0x040000BC >>= writeSlotW32 bus slotDma1Src
+                DMA.runDmaIfTriggered (dmaOps bus) bus 1
         off | off >= 0xC8 && off <= 0xCB -> do
             MV.write ioRegs (fromIntegral off) val
             when (off == 0xCB) $
@@ -531,11 +529,9 @@ write8 bus@Bus{..} addr val = case addr `shiftR` 24 of
             old <- MV.read ioRegs 0xD3
             MV.write ioRegs 0xD3 val
             let rising = not (testBit old 7) && testBit val 7
-                isFifo = testBit val 7 && ((val `shiftR` 4) .&. 3) == 3
-            when isFifo $ do
-                when rising $ read32 bus 0x040000C8 >>= writeSlotW32 bus slotDma2Src
-                DMA.serviceFifoDrq (dmaOps bus) bus 2
-            when rising $ DMA.runDmaIfTriggered (dmaOps bus) bus 2
+            when rising $ do
+                read32 bus 0x040000C8 >>= writeSlotW32 bus slotDma2Src
+                DMA.runDmaIfTriggered (dmaOps bus) bus 2
         0xDF -> do
             old <- MV.read ioRegs 0xDF
             MV.write ioRegs 0xDF val

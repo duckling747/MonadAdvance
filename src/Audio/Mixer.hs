@@ -28,10 +28,7 @@ onTimerAudioOverflow refillFifo bus@Bus{..} timerIdx = do
     let timerA = if testBit sndCntH 10 then 1 else 0
         timerB = if testBit sndCntH 14 then 1 else 0
 
-
-        consumeFifo buf headSlot cntSlot latchSlot histVec dst = do
-            prev <- (fromIntegral <$> readSlotInt bus latchSlot) :: IO Int8
-            MV.unsafeWrite histVec 6 (fromIntegral prev / 128.0)
+        consumeFifo buf headSlot cntSlot latchSlot _histVec dst = do
             cnt <- readSlotInt bus cntSlot
             if cnt > 0
                 then do
@@ -41,17 +38,19 @@ onTimerAudioOverflow refillFifo bus@Bus{..} timerIdx = do
                     writeSlotInt bus headSlot ((hd + 1) .&. 31)
                     let !cnt' = cnt - 1
                     writeSlotInt bus cntSlot cnt'
-                    when (cnt' <= 16) $
+                    when (cnt' <= 4) $
                         refillFifo (if dst == 0x040000A0 then 1 else 2) dst
                 else do
                     refillFifo (if dst == 0x040000A0 then 1 else 2) dst
                     cnt2 <- readSlotInt bus cntSlot
-                    when (cnt2 > 0) $ do
-                        hd <- readSlotInt bus headSlot
-                        s  <- MV.unsafeRead buf hd
-                        writeSlotInt bus latchSlot (fromIntegral s)
-                        writeSlotInt bus headSlot ((hd + 1) .&. 31)
-                        writeSlotInt bus cntSlot (cnt2 - 1)
+                    if cnt2 > 0
+                        then do
+                            hd <- readSlotInt bus headSlot
+                            s  <- MV.unsafeRead buf hd
+                            writeSlotInt bus latchSlot (fromIntegral s)
+                            writeSlotInt bus headSlot ((hd + 1) .&. 31)
+                            writeSlotInt bus cntSlot (cnt2 - 1)
+                        else writeSlotInt bus latchSlot 0
 
     when (timerA == timerIdx) $
         consumeFifo fifoABuf slotFifoAHead slotFifoACount slotLatchA dsHistA 0x040000A0
@@ -132,6 +131,53 @@ stepPsgEnvelopes bus@Bus{..} cycles = do
         updateEnv psgEnv1 hleLastWav 0 s1CntH
         updateEnv psgEnv2 hleLastWav 1 s2CntL
         updateEnv psgEnv4 hleLastWav 2 s4CntL
+
+data HaasState = HaasState
+    !Double !Double !Double !Double !Double !Int
+    !Double !Double !Double !Double
+
+data HaasOut = HaasOut !Float !Float !HaasState
+
+data GbaSampleOut = GbaSampleOut !Double !Double !Double !Double !Double !Double !Word16 !Double !Double !Double !Double !Double !Double !Double
+
+-- | Stage 2: Haas cochlear spatial postprocessing applied cleanly on top of raw GBA stereo (dryL, dryR).
+{-# INLINE applyHaasCochlear #-}
+applyHaasCochlear :: MV.IOVector Double -> MV.IOVector Double -> Double -> Double -> HaasState -> IO HaasOut
+applyHaasCochlear xfeedBufL xfeedBufR !dryL !dryR (HaasState !prevInL !prevInR !dcOutL !dcOutR !lp1L !xfIdx !envFastL !envSlowL !envFastR !envSlowR) = do
+    let !noDcL    = dryL - prevInL + 0.999 * dcOutL
+        !noDcR    = dryR - prevInR + 0.999 * dcOutR
+        !bassMono = lp1L + 0.021 * (0.5 * (noDcL + noDcR) - lp1L)
+        !highL    = noDcL - bassMono
+        !highR    = noDcR - bassMono
+        !haasIdx  = (xfIdx - 26) .&. 31
+
+    !haasDelL <- MV.unsafeRead xfeedBufL haasIdx
+    !haasDelR <- MV.unsafeRead xfeedBufR haasIdx
+    MV.unsafeWrite xfeedBufL xfIdx highL
+    MV.unsafeWrite xfeedBufR xfIdx highR
+
+    let softClip x
+            | x >  0.88 = let !y = (x - 0.88) / 0.12 in  0.88 + 0.12 * (y / (1.0 + y))
+            | x < -0.88 = let !y = (-x - 0.88) / 0.12 in -0.88 - 0.12 * (y / (1.0 + y))
+            | otherwise = x
+
+        !fusedL  = bassMono + highL + 0.24 * haasDelR
+        !fusedR  = bassMono + highR + 0.24 * haasDelL
+        !absL    = abs fusedL
+        !absR    = abs fusedR
+        !fastL'  = envFastL + 0.018 * (absL - envFastL)
+        !slowL'  = envSlowL + 0.00075 * (absL - envSlowL)
+        !fastR'  = envFastR + 0.018 * (absR - envFastR)
+        !slowR'  = envSlowR + 0.00075 * (absR - envSlowR)
+        !onsetL  = max 0.0 (fastL' - slowL')
+        !onsetR  = max 0.0 (fastR' - slowR')
+        !shapedL = fusedL * (1.0 + 0.45 * onsetL)
+        !shapedR = fusedR * (1.0 + 0.45 * onsetR)
+        !outL    = softClip shapedL
+        !outR    = softClip shapedR
+        !sL      = realToFrac (outL * 0.92) :: Float
+        !sR      = realToFrac (outR * 0.92) :: Float
+    pure (HaasOut sL sR (HaasState dryL dryR noDcL noDcR bassMono ((xfIdx + 1) .&. 31) fastL' slowL' fastR' slowR'))
 
 stepAudioMixer :: Bus -> Word32 -> IO ()
 stepAudioMixer bus@Bus{..} cycles = do
@@ -225,20 +271,11 @@ stepAudioMixer bus@Bus{..} cycles = do
 
                     masterL = (fromIntegral ((sndCntL `shiftR` 4) .&. 0x7) + 1.0) / 8.0 :: Double
                     masterR = (fromIntegral (sndCntL .&. 0x7) + 1.0) / 8.0 :: Double
-                    tAIdx   = if testBit sndCntH 10 then 1 else 0
-                    tBIdx   = if testBit sndCntH 14 then 1 else 0
-                curTA <- fromIntegral <$> rdIo16 bus (0x100 + tAIdx * 4) :: IO Double
-                relTA <- fromIntegral <$> MV.unsafeRead timersReload tAIdx :: IO Double
-                curTB <- fromIntegral <$> rdIo16 bus (0x100 + tBIdx * 4) :: IO Double
-                relTB <- fromIntegral <$> MV.unsafeRead timersReload tBIdx :: IO Double
-                let !spanA  = max 1.0 (65536.0 - relTA)
-                    !fracA  = max 0.0 (min 1.0 ((curTA - relTA) / spanA))
-                    !spanB  = max 1.0 (65536.0 - relTB)
-                    !fracB  = max 0.0 (min 1.0 ((curTB - relTB) / spanB))
+
                 rawA0     <- (fromIntegral <$> readSlotInt bus slotLatchA) :: IO Int8
                 rawB0     <- (fromIntegral <$> readSlotInt bus slotLatchB) :: IO Int8
-                prevA0    <- MV.unsafeRead dsHistA 6
-                prevB0    <- MV.unsafeRead dsHistB 6
+                psgLpL0   <- MV.unsafeRead dsHistA 6
+                psgLpR0   <- MV.unsafeRead dsHistB 6
                 s1A0      <- MV.unsafeRead dsHistA 4
                 s2A0      <- MV.unsafeRead dsHistA 5
                 s1B0      <- MV.unsafeRead dsHistB 4
@@ -260,10 +297,8 @@ stepAudioMixer bus@Bus{..} cycles = do
                 lp1L0     <- readScalarDbl busScalars 4
                 xfIdx0    <- readScalarInt busScalars 5
 
-                let !currA     = fromIntegral rawA0 / 128.0 :: Double
-                    !currB     = fromIntegral rawB0 / 128.0 :: Double
-                    !inA       = prevA0 + fracA * (currA - prevA0)
-                    !inB       = prevB0 + fracB * (currB - prevB0)
+                let !inA       = fromIntegral rawA0 / 128.0 :: Double
+                    !inB       = fromIntegral rawB0 / 128.0 :: Double
                     !dp3       = freq3 / sampleRate
                     !dp4       = freq4 / sampleRate
                     !playBank  = if testBit s3CntL 6 then 1 else 0
@@ -297,44 +332,8 @@ stepAudioMixer bus@Bus{..} cycles = do
                             then (shifted .&. complement (1 `shiftL` 6)) .|. (xorBit `shiftL` 6)
                             else shifted
 
-                    stepLfsr 0 !x = x
-                    stepLfsr k !x = stepLfsr (k - 1) (noiseStep x)
-
-                    softClip x
-                        | x >  0.88 = let !y = (x - 0.88) / 0.12 in  0.88 + 0.12 * (y / (1.0 + y))
-                        | x < -0.88 = let !y = (-x - 0.88) / 0.12 in -0.88 - 0.12 * (y / (1.0 + y))
-                        | otherwise = x
-
-                    genOneSample
-                        :: Int -> Word32
-                        -> Double -> Double -> Double -> Double -> Word16
-                        -> Double -> Double -> Double -> Double -> Double
-                        -> Double -> Double -> Double -> Double -> Double -> Int
-                        -> Double -> Double -> Double -> Double
-                        -> IO Int
-                    genOneSample !idx 0 !p1 !p2 !p3 !p4 !lfsr !s1A !s2A !s1B !s2B !prevC3 !prevInL !prevInR !dcOutL !dcOutR !lp1L !xfIdx !envFastL !envSlowL !envFastR !envSlowR = do
-                        writeScalarDbl busScalars 6 p1
-                        writeScalarDbl busScalars 7 p2
-                        writeScalarDbl busScalars 8 p3
-                        writeScalarDbl busScalars 9 p4
-                        writeScalarW64 busScalars 10 (fromIntegral lfsr)
-                        writeScalarDbl busScalars 0 prevInL
-                        writeScalarDbl busScalars 1 prevInR
-                        writeScalarDbl busScalars 2 dcOutL
-                        writeScalarDbl busScalars 3 dcOutR
-                        writeScalarDbl busScalars 4 lp1L
-                        writeScalarInt busScalars 5 xfIdx
-                        MV.unsafeWrite dsHistA 4 s1A
-                        MV.unsafeWrite dsHistA 5 s2A
-                        MV.unsafeWrite dsHistB 4 s1B
-                        MV.unsafeWrite dsHistB 5 s2B
-                        MV.unsafeWrite dsHistA 1 prevC3
-                        MV.unsafeWrite dsHistA 2 envFastL
-                        MV.unsafeWrite dsHistA 3 envSlowL
-                        MV.unsafeWrite dsHistB 2 envFastR
-                        MV.unsafeWrite dsHistB 3 envSlowR
-                        pure idx
-                    genOneSample !idx n !p1 !p2 !p3 !p4 !lfsr !s1A !s2A !s1B !s2B !prevC3 !prevInL !prevInR !dcOutL !dcOutR !lp1L !xfIdx !envFastL !envSlowL !envFastR !envSlowR = do
+                    -- Stage 1: Hardware-accurate GBA sample synthesis (mGBA reference stage)
+                    synthesizeGbaSample !p1 !p2 !p3 !p4 !lfsr !psgLpL !psgLpR !s1A !s2A !s1B !s2B !prevC3 = do
                         let !(# p1w, c1 #) = evalSquare8x p1 freq1 duty1 vol1
                             !(# p2w, c2 #) = evalSquare8x p2 freq2 duty2 vol2
                             !p3' = p3 + dp3
@@ -364,65 +363,88 @@ stepAudioMixer bus@Bus{..} cycles = do
                             else
                                 pure (prevC3 * 0.85)
 
-                        let !p4'        = p4 + dp4
-                            !noiseSteps = if vol4 > 0 then (floor p4' :: Int) else 0
-                            !p4w        = p4' - fromIntegral noiseSteps
-                            !lfsr'      = if noiseSteps > 0 then stepLfsr noiseSteps lfsr else lfsr
-                            !c4         = if vol4 > 0
-                                          then (if not (testBit lfsr' 0) then 1.0 else -1.0) * (vol4 / 15.0)
-                                          else 0
+                        let !(# p4w, lfsr', c4 #) =
+                                if vol4 > 0 && dp4 > 0
+                                    then
+                                        let !invDp = 1.0 / dp4
+                                            bitVal !x = if not (testBit x 0) then 1.0 else -1.0
+                                            integrate !remPhase !curLfsr !acc
+                                                | remPhase >= 1.0 =
+                                                    let !nxt = noiseStep curLfsr
+                                                    in integrate (remPhase - 1.0) nxt (acc + bitVal curLfsr * invDp)
+                                                | otherwise =
+                                                    (# remPhase, curLfsr, (acc + bitVal curLfsr * remPhase * invDp) * (vol4 / 15.0) #)
+                                        in if p4 + dp4 < 1.0
+                                            then (# p4 + dp4, lfsr, bitVal lfsr * (vol4 / 15.0) #)
+                                            else
+                                                let !firstDur = (1.0 - p4) * invDp
+                                                    !nxt0     = noiseStep lfsr
+                                                in integrate (p4 + dp4 - 1.0) nxt0 (bitVal lfsr * firstDur)
+                                    else (# p4, lfsr, 0.0 #)
 
                             !f1A = s1A + 0.52 * (inA - s1A)
                             !la  = s2A + 0.52 * (f1A - s2A)
                             !f1B = s1B + 0.52 * (inB - s1B)
                             !lb  = s2B + 0.52 * (f1B - s2B)
 
-                            !psgL = masterL * psgGain *
+                            !rawPsgL = masterL * psgGain *
                                 ( (if en1L then c1 else 0)
                                 + (if en2L then c2 else 0)
                                 + (if en3L then c3 else 0)
                                 + (if en4L then c4 else 0) ) * 0.22
 
-                            !psgR = masterR * psgGain *
+                            !rawPsgR = masterR * psgGain *
                                 ( (if en1R then c1 else 0)
                                 + (if en2R then c2 else 0)
                                 + (if en3R then c3 else 0)
                                 + (if en4R then c4 else 0) ) * 0.22
+
+                            !psgL = psgLpL + 0.35 * (rawPsgL - psgLpL)
+                            !psgR = psgLpR + 0.35 * (rawPsgR - psgLpR)
 
                             !pcmA = la * gainA
                             !pcmB = lb * gainB
 
                             !dryL = psgL + (if enAL then pcmA else 0) + (if enBL then pcmB else 0)
                             !dryR = psgR + (if enAR then pcmA else 0) + (if enBR then pcmB else 0)
+                        pure (GbaSampleOut dryL dryR p1w p2w p3w p4w lfsr' psgL psgR f1A la f1B lb c3)
 
-                            !noDcL    = dryL - prevInL + 0.999 * dcOutL
-                            !noDcR    = dryR - prevInR + 0.999 * dcOutR
-                            !bassMono = lp1L + 0.021 * (0.5 * (noDcL + noDcR) - lp1L)
-                            !highL    = noDcL - bassMono
-                            !highR    = noDcR - bassMono
-                            !haasIdx  = (xfIdx - 26) .&. 31
-
-                        !haasDelL <- MV.unsafeRead xfeedBufL haasIdx
-                        !haasDelR <- MV.unsafeRead xfeedBufR haasIdx
-                        MV.unsafeWrite xfeedBufL xfIdx highL
-                        MV.unsafeWrite xfeedBufR xfIdx highR
-
-                        let !fusedL  = bassMono + highL + 0.24 * haasDelR
-                            !fusedR  = bassMono + highR + 0.24 * haasDelL
-                            !absL    = abs fusedL
-                            !absR    = abs fusedR
-                            !fastL'  = envFastL + 0.018 * (absL - envFastL)
-                            !slowL'  = envSlowL + 0.00075 * (absL - envSlowL)
-                            !fastR'  = envFastR + 0.018 * (absR - envFastR)
-                            !slowR'  = envSlowR + 0.00075 * (absR - envSlowR)
-                            !onsetL  = max 0.0 (fastL' - slowL')
-                            !onsetR  = max 0.0 (fastR' - slowR')
-                            !shapedL = fusedL * (1.0 + 0.45 * onsetL)
-                            !shapedR = fusedR * (1.0 + 0.45 * onsetR)
-                            !outL    = softClip shapedL
-                            !outR    = softClip shapedR
-                            !sL      = realToFrac (outL * 0.92) :: Float
-                            !sR      = realToFrac (outR * 0.92) :: Float
+                    genOneSample
+                        :: Int -> Word32
+                        -> Double -> Double -> Double -> Double -> Word16
+                        -> Double -> Double -> Double -> Double -> Double -> Double -> Double
+                        -> Double -> Double -> Double -> Double -> Double -> Int
+                        -> Double -> Double -> Double -> Double
+                        -> IO Int
+                    genOneSample !idx 0 !p1 !p2 !p3 !p4 !lfsr !psgLpL !psgLpR !s1A !s2A !s1B !s2B !prevC3 !prevInL !prevInR !dcOutL !dcOutR !lp1L !xfIdx !envFastL !envSlowL !envFastR !envSlowR = do
+                        writeScalarDbl busScalars 6 p1
+                        writeScalarDbl busScalars 7 p2
+                        writeScalarDbl busScalars 8 p3
+                        writeScalarDbl busScalars 9 p4
+                        writeScalarW64 busScalars 10 (fromIntegral lfsr)
+                        writeScalarDbl busScalars 0 prevInL
+                        writeScalarDbl busScalars 1 prevInR
+                        writeScalarDbl busScalars 2 dcOutL
+                        writeScalarDbl busScalars 3 dcOutR
+                        writeScalarDbl busScalars 4 lp1L
+                        writeScalarInt busScalars 5 xfIdx
+                        MV.unsafeWrite dsHistA 6 psgLpL
+                        MV.unsafeWrite dsHistB 6 psgLpR
+                        MV.unsafeWrite dsHistA 4 s1A
+                        MV.unsafeWrite dsHistA 5 s2A
+                        MV.unsafeWrite dsHistB 4 s1B
+                        MV.unsafeWrite dsHistB 5 s2B
+                        MV.unsafeWrite dsHistA 1 prevC3
+                        MV.unsafeWrite dsHistA 2 envFastL
+                        MV.unsafeWrite dsHistA 3 envSlowL
+                        MV.unsafeWrite dsHistB 2 envFastR
+                        MV.unsafeWrite dsHistB 3 envSlowR
+                        pure idx
+                    genOneSample !idx n !p1 !p2 !p3 !p4 !lfsr !psgLpL !psgLpR !s1A !s2A !s1B !s2B !prevC3 !prevInL !prevInR !dcOutL !dcOutR !lp1L !xfIdx !envFastL !envSlowL !envFastR !envSlowR = do
+                        GbaSampleOut dryL dryR p1w p2w p3w p4w lfsr' psgL psgR f1A la f1B lb c3 <-
+                            synthesizeGbaSample p1 p2 p3 p4 lfsr psgLpL psgLpR s1A s2A s1B s2B prevC3
+                        HaasOut sL sR (HaasState prevInL' prevInR' dcOutL' dcOutR' lp1L' xfIdx' fastL' slowL' fastR' slowR') <-
+                            applyHaasCochlear xfeedBufL xfeedBufR dryL dryR (HaasState prevInL prevInR dcOutL dcOutR lp1L xfIdx envFastL envSlowL envFastR envSlowR)
 
                         if idx + 1 < 8192
                             then do
@@ -432,9 +454,9 @@ stepAudioMixer bus@Bus{..} cycles = do
                                 SMV.unsafeWrite rawAudioBuf (idx + 1) rawR16
                                 SMV.unsafeWrite audioBuf idx sL
                                 SMV.unsafeWrite audioBuf (idx + 1) sR
-                                genOneSample (idx + 2) (n - 1) p1w p2w p3w p4w lfsr' f1A la f1B lb c3 dryL dryR noDcL noDcR bassMono ((xfIdx + 1) .&. 31) fastL' slowL' fastR' slowR'
-                            else genOneSample idx 0 p1w p2w p3w p4w lfsr' f1A la f1B lb c3 dryL dryR noDcL noDcR bassMono ((xfIdx + 1) .&. 31) fastL' slowL' fastR' slowR'
+                                genOneSample (idx + 2) (n - 1) p1w p2w p3w p4w lfsr' psgL psgR f1A la f1B lb c3 prevInL' prevInR' dcOutL' dcOutR' lp1L' xfIdx' fastL' slowL' fastR' slowR'
+                            else genOneSample idx 0 p1w p2w p3w p4w lfsr' psgL psgR f1A la f1B lb c3 prevInL' prevInR' dcOutL' dcOutR' lp1L' xfIdx' fastL' slowL' fastR' slowR'
 
                 prevLen <- readSlotInt bus slotAudioBufLen
-                nextLen <- genOneSample prevLen samples p10 p20 p30 p40 lfsr0 s1A0 s2A0 s1B0 s2B0 prevC30 prevInL0 prevInR0 dcOutL0 dcOutR0 lp1L0 xfIdx0 envFastL0 envSlowL0 envFastR0 envSlowR0
+                nextLen <- genOneSample prevLen samples p10 p20 p30 p40 lfsr0 psgLpL0 psgLpR0 s1A0 s2A0 s1B0 s2B0 prevC30 prevInL0 prevInR0 dcOutL0 dcOutR0 lp1L0 xfIdx0 envFastL0 envSlowL0 envFastR0 envSlowR0
                 writeSlotInt bus slotAudioBufLen nextLen

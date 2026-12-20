@@ -595,7 +595,7 @@ testAudioHardwareAndFifo = do
     write16 bus 0x040000C4 4
     write16 bus 0x040000C6 0xB600
     cntAfterStart <- readSlotInt bus slotFifoACount
-    assertEq "DMA1 pre-fills FIFO A to 32 bytes" 32 cntAfterStart
+    assertEq "DMA1 waits for Timer 0 DRQ before filling FIFO A" 0 cntAfterStart
 
     write16 bus 0x04000100 0xFC00
     write16 bus 0x04000102 0x0080
@@ -3741,7 +3741,7 @@ testFifoDmaIgnoresDstAddressAndIncrement = do
     write16 bus 0x04000102 0x0080
     void $ stepTimers bus 17
     assertEq "Sound FIFO DMA did not overwrite 0x040000B0" 0 =<< read32 bus 0x040000B0
-    assertEq "Sound FIFO DMA refilled FIFO A to 31 bytes" 31 =<< readSlotInt bus slotFifoACount
+    assertEq "Sound FIFO DMA refilled FIFO A to 15 bytes" 15 =<< readSlotInt bus slotFifoACount
     putStrLn "PASS: Sound FIFO DMA locks destination to FIFO register"
 
 testSemiTransparentObjFallsBackToBrightnessFade :: IO ()

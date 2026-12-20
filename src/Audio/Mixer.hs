@@ -69,15 +69,15 @@ stepPsgEnvelopes bus@Bus{..} cycles = do
         s2CntH <- rdIo16 bus 0x6C
         s3CntX <- rdIo16 bus 0x74
         s4CntH <- rdIo16 bus 0x7C
-        let tickLen reg lenRef envRef =
+        let tickLen reg lenRef envRef actIdx =
                 when (testBit reg 14) $ do
                     l <- readIORef lenRef
                     if l > 1
                         then writeIORef' lenRef (l - 1)
-                        else writeIORef' lenRef 0 >> writeIORef' envRef 0
-        tickLen s1CntX psgLen1 psgEnv1
-        tickLen s2CntH psgLen2 psgEnv2
-        tickLen s4CntH psgLen4 psgEnv4
+                        else writeIORef' lenRef 0 >> writeIORef' envRef 0 >> MV.unsafeWrite hleLastWav actIdx 0
+        tickLen s1CntX psgLen1 psgEnv1 4
+        tickLen s2CntH psgLen2 psgEnv2 5
+        tickLen s4CntH psgLen4 psgEnv4 6
         when (testBit s3CntX 14) $ do
             l3 <- readIORef psgLen3
             writeIORef' psgLen3 (if l3 > 1 then l3 - 1 else 0)
@@ -101,11 +101,14 @@ stepPsgEnvelopes bus@Bus{..} cycles = do
                     let delta   = curFreq `shiftR` swShift
                         newFreq = if swNeg then curFreq - delta else curFreq + delta
                     if newFreq > 2047
-                        then writeIORef' psgEnv1 0
+                        then writeIORef' psgEnv1 0 >> MV.unsafeWrite hleLastWav 4 0
                         else when (newFreq >= 0) $ do
                             let nextX = (s1CntX .&. complement 0x7FF) .|. (fromIntegral newFreq .&. 0x7FF)
                             MV.unsafeWrite ioRegs 0x64 (fromIntegral nextX)
                             MV.unsafeWrite ioRegs 0x65 (fromIntegral (nextX `shiftR` 8))
+                            let next2 = if swNeg then newFreq - (newFreq `shiftR` swShift) else newFreq + (newFreq `shiftR` swShift)
+                            when (not swNeg && next2 > 2047) $
+                                writeIORef' psgEnv1 0 >> MV.unsafeWrite hleLastWav 4 0
                 else MV.unsafeWrite hleLastWav 3 (swCnt + 1)
 
     sub <- fromIntegral <$> readScalarW64 busScalars 26 :: IO Word32
@@ -188,9 +191,10 @@ stepAudioMixer bus@Bus{..} cycles = do
                     duty2 = dutyThresh ((s2CntL `shiftR` 6) .&. 0x3)
 
                     ch3On    = testBit s3CntL 7 && (not (testBit s3CntX 14) || len3 > 0)
+                    ch3Dim64 = testBit s3CntL 5
                     vol3Code = (s3CntH `shiftR` 13) .&. 0x7
                     rate3    = fromIntegral (s3CntX .&. 0x7FF) :: Double
-                    freq3    = if rate3 < 2048 then 65536.0 / (2048.0 - rate3) else 0
+                    freq3    = if rate3 < 2048 then (if ch3Dim64 then 32768.0 else 65536.0) / (2048.0 - rate3) else 0
 
                     divCode = fromIntegral (s4CntH .&. 0x7) :: Double
                     shiftN  = fromIntegral ((s4CntH `shiftR` 4) .&. 0xF) :: Int
@@ -263,12 +267,13 @@ stepAudioMixer bus@Bus{..} cycles = do
                     !dp3       = freq3 / sampleRate
                     !dp4       = freq4 / sampleRate
                     !playBank  = if testBit s3CntL 6 then 1 else 0
-                    !volScale3 = case vol3Code of
-                        1 -> 1.0
-                        2 -> 0.5
-                        3 -> 0.25
-                        4 -> 0.75
-                        _ -> 0.0
+                    !volScale3 = if vol3Code >= 4
+                        then 0.75
+                        else case vol3Code of
+                            1 -> 1.0
+                            2 -> 0.5
+                            3 -> 0.25
+                            _ -> 0.0
                     !ch3Active = ch3On && vol3Code /= 0 && freq3 > 0 && freq3 < 21000.0
                     !en1L  = testBit sndCntL 12
                     !en2L  = testBit sndCntL 13
@@ -337,13 +342,17 @@ stepAudioMixer bus@Bus{..} cycles = do
 
                         c3 <- if ch3Active
                             then do
-                                let !pos  = p3w * 32.0
-                                    !ipos = floor pos :: Int
-                                    !idx0 = ipos .&. 31
-                                    !idx1 = (idx0 + 1) .&. 31
-                                    !frac = pos - fromIntegral ipos
+                                let !steps = if ch3Dim64 then 64 else 32
+                                    !mask  = steps - 1
+                                    !pos   = p3w * fromIntegral steps
+                                    !ipos  = floor pos :: Int
+                                    !idx0  = ipos .&. mask
+                                    !idx1  = (idx0 + 1) .&. mask
+                                    !frac  = pos - fromIntegral ipos
                                     readNib i = do
-                                        wb <- MV.unsafeRead waveRam (playBank * 16 + (i `shiftR` 1))
+                                        let !bank = if ch3Dim64 then ((playBank + (i `shiftR` 5)) .&. 1) else playBank
+                                            !off  = (i .&. 31) `shiftR` 1
+                                        wb <- MV.unsafeRead waveRam (bank * 16 + off)
                                         pure $ if testBit i 0
                                             then fromIntegral (wb .&. 0xF) :: Double
                                             else fromIntegral ((wb `shiftR` 4) .&. 0xF) :: Double

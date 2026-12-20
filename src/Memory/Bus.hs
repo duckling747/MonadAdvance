@@ -219,15 +219,16 @@ read8 Bus{..} addr = case addr `shiftR` 24 of
                         if not (testBit base84 7)
                             then pure 0
                             else do
-                                e1 <- readIORef psgEnv1
-                                e2 <- readIORef psgEnv2
+                                a1 <- MV.unsafeRead hleLastWav 4
+                                a2 <- MV.unsafeRead hleLastWav 5
                                 l3 <- readIORef psgLen3
                                 s3 <- MV.read ioRegs 0x70
-                                e4 <- readIORef psgEnv4
-                                let !b0 = if e1 > 0 then 0x01 else 0
-                                    !b1 = if e2 > 0 then 0x02 else 0
-                                    !b2 = if testBit s3 7 && l3 > 0 then 0x04 else 0
-                                    !b3 = if e4 > 0 then 0x08 else 0
+                                s3X <- MV.read ioRegs 0x75
+                                a4 <- MV.unsafeRead hleLastWav 6
+                                let !b0 = if a1 /= 0 then 0x01 else 0
+                                    !b1 = if a2 /= 0 then 0x02 else 0
+                                    !b2 = if testBit s3 7 && (not (testBit s3X 6) || l3 > 0) then 0x04 else 0
+                                    !b3 = if a4 /= 0 then 0x08 else 0
                                 pure ((base84 .&. 0x80) .|. b0 .|. b1 .|. b2 .|. b3)
                 else if off == 0xB8 || off == 0xB9 || off == 0xC4 || off == 0xC5
                      || off == 0xD0 || off == 0xD1 || off == 0xDC || off == 0xDD
@@ -373,30 +374,49 @@ write8 bus@Bus{..} addr val = case addr `shiftR` 24 of
     0x04 -> case addr .&. 0xFFFFFF of
         0x63 -> do
             MV.write ioRegs 0x63 val
-            when ((val .&. 0xF8) == 0) $ writeIORef' psgEnv1 0
+            when ((val .&. 0xF8) == 0) $ do
+                writeIORef' psgEnv1 0
+                MV.unsafeWrite hleLastWav 4 0
         0x65 -> do
             MV.write ioRegs 0x65 val
             when (testBit val 7) $ do
                 lo <- MV.read ioRegs 0x62
                 hi <- MV.read ioRegs 0x63
                 if (hi .&. 0xF8) == 0
-                    then writeIORef' psgEnv1 0
-                    else writeIORef' psgEnv1 (fromIntegral ((hi `shiftR` 4) .&. 0xF))
+                    then do
+                        writeIORef' psgEnv1 0
+                        MV.unsafeWrite hleLastWav 4 0
+                    else do
+                        writeIORef' psgEnv1 (fromIntegral ((hi `shiftR` 4) .&. 0xF))
+                        MV.unsafeWrite hleLastWav 4 1
                 writeIORef' psgLen1 (64 - fromIntegral (lo .&. 0x3F))
                 MV.unsafeWrite hleLastWav 0 0
                 MV.unsafeWrite hleLastWav 3 0
                 writeScalarDbl busScalars 6 0
+                swReg <- MV.read ioRegs 0x60
+                fLo <- MV.read ioRegs 0x64
+                let swNeg = testBit swReg 3
+                    swShift = fromIntegral (swReg .&. 0x7) :: Int
+                    curFreq = (fromIntegral fLo .|. ((fromIntegral (val .&. 0x7)) `shiftL` 8)) :: Int
+                when (swShift > 0 && not swNeg && curFreq + (curFreq `shiftR` swShift) > 2047) $
+                    MV.unsafeWrite hleLastWav 4 0
         0x69 -> do
             MV.write ioRegs 0x69 val
-            when ((val .&. 0xF8) == 0) $ writeIORef' psgEnv2 0
+            when ((val .&. 0xF8) == 0) $ do
+                writeIORef' psgEnv2 0
+                MV.unsafeWrite hleLastWav 5 0
         0x6D -> do
             MV.write ioRegs 0x6D val
             when (testBit val 7) $ do
                 lo <- MV.read ioRegs 0x68
                 hi <- MV.read ioRegs 0x69
                 if (hi .&. 0xF8) == 0
-                    then writeIORef' psgEnv2 0
-                    else writeIORef' psgEnv2 (fromIntegral ((hi `shiftR` 4) .&. 0xF))
+                    then do
+                        writeIORef' psgEnv2 0
+                        MV.unsafeWrite hleLastWav 5 0
+                    else do
+                        writeIORef' psgEnv2 (fromIntegral ((hi `shiftR` 4) .&. 0xF))
+                        MV.unsafeWrite hleLastWav 5 1
                 writeIORef' psgLen2 (64 - fromIntegral (lo .&. 0x3F))
                 MV.unsafeWrite hleLastWav 1 0
                 writeScalarDbl busScalars 7 0
@@ -408,19 +428,27 @@ write8 bus@Bus{..} addr val = case addr `shiftR` 24 of
             when (testBit val 7) $ do
                 lo <- MV.read ioRegs 0x72
                 writeIORef' psgLen3 (256 - fromIntegral lo)
+                writeScalarDbl busScalars 8 0
         0x79 -> do
             MV.write ioRegs 0x79 val
-            when ((val .&. 0xF8) == 0) $ writeIORef' psgEnv4 0
+            when ((val .&. 0xF8) == 0) $ do
+                writeIORef' psgEnv4 0
+                MV.unsafeWrite hleLastWav 6 0
         0x7D -> do
             MV.write ioRegs 0x7D val
             when (testBit val 7) $ do
                 lo <- MV.read ioRegs 0x78
                 hi <- MV.read ioRegs 0x79
                 if (hi .&. 0xF8) == 0
-                    then writeIORef' psgEnv4 0
-                    else writeIORef' psgEnv4 (fromIntegral ((hi `shiftR` 4) .&. 0xF))
+                    then do
+                        writeIORef' psgEnv4 0
+                        MV.unsafeWrite hleLastWav 6 0
+                    else do
+                        writeIORef' psgEnv4 (fromIntegral ((hi `shiftR` 4) .&. 0xF))
+                        MV.unsafeWrite hleLastWav 6 1
                 writeIORef' psgLen4 (64 - fromIntegral (lo .&. 0x3F))
                 MV.unsafeWrite hleLastWav 2 0
+                writeScalarDbl busScalars 9 0
                 writeScalarW64 busScalars 10 0x7FFF
         off | off >= 0x90 && off <= 0x9F -> do
             s3L <- MV.read ioRegs 0x70
@@ -446,6 +474,9 @@ write8 bus@Bus{..} addr val = case addr `shiftR` 24 of
                     writeIORef' psgEnv1 0
                     writeIORef' psgEnv2 0
                     writeIORef' psgEnv4 0
+                    MV.unsafeWrite hleLastWav 4 0
+                    MV.unsafeWrite hleLastWav 5 0
+                    MV.unsafeWrite hleLastWav 6 0
                     writeIORef' psgLen1 0
                     writeIORef' psgLen2 0
                     writeIORef' psgLen3 0

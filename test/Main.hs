@@ -7,6 +7,7 @@ import Data.Primitive.ByteArray (fillByteArray, newByteArray, unsafeFreezeByteAr
 import FuzzOracleTests (runAllFuzzOracleTests)
 import Cartridge (Cartridge(..), SaveType(..), SensorType(..), loadCartridge)
 import Control.Monad (forM_, unless, void, when)
+import Audio.Mixer (stepAudioMixer)
 import CPU.ALU (barrelShiftImm)
 import CPU.Core (CPU(..), getReg, newCPU, runCycles, setReg, stepCPU, triggerIRQ)
 import CPU.Instruction (ShiftType(..))
@@ -343,6 +344,7 @@ main = do
     testOamAffineMatrix31HighIndex
     testSram8BitMirrorAndBusWidth
     testBitmapModeIgnoresLowObjTiles
+    testAudioCh3Force75And64StepAndCh1SecondSweep
     runAllFuzzOracleTests
 
     hasRomsDir <- doesDirectoryExist "test/roms"
@@ -4038,3 +4040,49 @@ runOracleTrace path frames inputs mBisectFrame outPath = do
 
             writeFile outPath ("[\n" <> intercalate ",\n" records <> "\n]\n")
             putStrLn ("ORACLE: wrote " <> show (length records) <> " records to " <> outPath)
+
+testAudioCh3Force75And64StepAndCh1SecondSweep :: IO ()
+testAudioCh3Force75And64StepAndCh1SecondSweep = do
+    bus <- newBus dummyCart
+    write16 bus 0x04000084 0x0080 -- Master sound enable
+    write16 bus 0x04000080 0x7777 -- Enable PSG 1..4 L/R at max volume
+    write16 bus 0x04000082 0x0002 -- PSG volume 100%
+
+    -- 1. Channel 3 continuous playback (bit 14 == 0) keeps SOUNDCNT_X bit 2 active even when len3 == 0
+    forM_ [0x04000090, 0x04000092 .. 0x0400009E] $ \a -> write16 bus a 0xF0F0
+    write16 bus 0x04000070 0x0080 -- Ch3 DAC on, 32-step mode
+    write16 bus 0x04000072 0xE0FF -- Force 75% volume (bit 15 = 1, vol3Code = 7), length = 1
+    write16 bus 0x04000074 0x8600 -- Trigger (bit 15 = 1), continuous (bit 14 = 0)
+    void $ stepTimers bus 65536
+    scx <- read8 bus 0x04000084
+    assertEq "SOUNDCNT_X bit 2 remains active in continuous mode when len3 == 0" 0x84 scx
+
+    -- 2. Channel 3 Force 75% volume (vol3Code = 7) produces non-zero audio samples
+    stepAudioMixer bus 8192
+    bufLen <- readScalarInt (busScalars bus) 45
+    assertEq "Ch3 Force 75% volume (vol3Code=7) generates samples" True (bufLen > 0)
+    s0 <- SMV.read (rawAudioBuf bus) 0
+    s1 <- SMV.read (rawAudioBuf bus) 2
+    assertEq "Ch3 Force 75% volume produces non-zero PCM waveform" True (s0 /= 0 || s1 /= 0)
+
+    -- 3. Channel 3 64-step dual-bank mode (bit 5 = 1) plays across both banks
+    write16 bus 0x04000070 0x00C0 -- Select Bank 1 so writes go to Bank 0
+    forM_ [0x04000090, 0x04000092 .. 0x0400009E] $ \a -> write16 bus a 0x0000
+    write16 bus 0x04000070 0x00A0 -- Ch3 DAC on + 64-step dual-bank mode (bit 5 = 1)
+    write16 bus 0x04000074 0x8700 -- Trigger in 64-step mode
+    writeScalarInt (busScalars bus) 45 0
+    stepAudioMixer bus 8192
+    bufLen64 <- readScalarInt (busScalars bus) 45
+    assertEq "Ch3 64-step dual-bank mode generates samples" True (bufLen64 > 0)
+
+    -- 4. Channel 1 second sweep overflow check on 128 Hz tick:
+    -- Initial freq = 1024 (0x400), shift = 1 -> first step: 1024 + 512 = 1536 (<= 2047),
+    -- second overflow check: 1536 + 768 = 2304 (> 2047) -> mutes Channel 1 immediately!
+    write16 bus 0x04000060 0x0011 -- Period=1, add, shift=1
+    write16 bus 0x04000062 0xF080 -- Env vol = 15
+    write16 bus 0x04000064 0x8400 -- Trigger + freq 1024
+    void $ stepTimers bus 131072
+    envAfterSecondCheck <- readIORef (psgEnv1 bus)
+    assertEq "PSG Ch1 second sweep overflow check mutes channel immediately" 0 envAfterSecondCheck
+
+    putStrLn "PASS: Audio Ch3 Force 75%, 64-step dual-bank, continuous status, and Ch1 second sweep check"

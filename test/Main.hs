@@ -4,6 +4,7 @@ module Main (main) where
 
 import Control.Monad.ST (runST)
 import Data.Primitive.ByteArray (fillByteArray, newByteArray, unsafeFreezeByteArray)
+import FuzzOracleTests (runAllFuzzOracleTests)
 import Cartridge (Cartridge(..), SaveType(..), SensorType(..), loadCartridge)
 import Control.Monad (forM_, unless, void, when)
 import CPU.ALU (barrelShiftImm)
@@ -342,6 +343,7 @@ main = do
     testOamAffineMatrix31HighIndex
     testSram8BitMirrorAndBusWidth
     testBitmapModeIgnoresLowObjTiles
+    runAllFuzzOracleTests
 
     hasRomsDir <- doesDirectoryExist "test/roms"
     when hasRomsDir $ do
@@ -1271,6 +1273,8 @@ testPpuBitmapModes = do
 
     -- 2. Mode 5 (160x128): x = 200 is outside 160px width -> shows backdrop (green 0x03E0)
     write16 bus 0x05000000 0x03E0 -- backdrop = green
+    write16 bus 0x04000020 0x0100
+    write16 bus 0x04000026 0x0100
     write16 bus 0x04000000 0x0405 -- Mode 5 + BG2
     renderScanline bus rbufs fb 0
     pOut5 <- SMV.unsafeRead fb 200

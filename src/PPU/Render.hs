@@ -98,7 +98,8 @@ readPal16 Bus{..} idx = rdByteArr16 palette ((idx .&. 0x1FF) * 2)
 
 readVram16 :: Bus -> Int -> IO Word16
 readVram16 Bus{..} off = do
-    let a = off .&. 0xFFFE
+    let m = off .&. 0x1FFFE
+        a = if m >= 0x18000 then m - 0x8000 else m
     lo <- fromIntegral <$> MV.unsafeRead vram a
     hi <- fromIntegral <$> MV.unsafeRead vram (a + 1)
     pure (lo .|. (hi `shiftL` 8))
@@ -304,7 +305,8 @@ computeWindowMask bus dispcnt y mask = do
             w1h <- readIo16 bus 0x42
             w1v <- readIo16 bus 0x46
 
-            let inRange a b v = if a == b then False else if a < b then v >= a && v < b else v >= a || v < b
+            let inRangeX a b v = if a == b then False else if a < b then v >= a && v < b else v >= a || v < b
+                inRangeY a b v = if a == b then False else if a < b then v >= a && v < b else v >= a || v < b
                 y0T = fromIntegral ((w0v `shiftR` 8) .&. 0xFF) :: Int
                 y0B = fromIntegral (w0v .&. 0xFF) :: Int
                 x0L = fromIntegral ((w0h `shiftR` 8) .&. 0xFF) :: Int
@@ -317,10 +319,10 @@ computeWindowMask bus dispcnt y mask = do
             let fillWin !x !xl !xr !wm
                     | x >= 240 = pure ()
                     | otherwise = do
-                        when (inRange xl xr x) $ MV.unsafeWrite mask x wm
+                        when (inRangeX xl xr x) $ MV.unsafeWrite mask x wm
                         fillWin (x + 1) xl xr wm
-            when (win1En && inRange y1T y1B y) $ fillWin 0 x1L x1R w1Mask
-            when (win0En && inRange y0T y0B y) $ fillWin 0 x0L x0R w0Mask
+            when (win1En && inRangeY y1T y1B y) $ fillWin 0 x1L x1R w1Mask
+            when (win0En && inRangeY y0T y0B y) $ fillWin 0 x0L x0R w0Mask
 
 applyObjWindowMask :: Bus -> Word16 -> Int -> IOVector Word8 -> IOVector Word8 -> IO ()
 applyObjWindowMask bus dispcnt y mask objWin = do
@@ -336,10 +338,14 @@ applyObjWindowMask bus dispcnt y mask objWin = do
         win0En = testBit dispcnt 13
         win1En = testBit dispcnt 14
 
-        inRange a b v
-            | a == b = False
-            | a < b              = v >= a && v < b
-            | otherwise          = v >= a || v < b
+        inRangeX a b v
+            | a == b    = False
+            | a < b     = v >= a && v < b
+            | otherwise = v >= a || v < b
+        inRangeY a b v
+            | a == b    = False
+            | a < b     = v >= a && v < b
+            | otherwise = v >= a || v < b
 
         x0L = fromIntegral ((w0h `shiftR` 8) .&. 0xFF) :: Int
         x0R = fromIntegral (w0h .&. 0xFF) :: Int
@@ -351,15 +357,15 @@ applyObjWindowMask bus dispcnt y mask objWin = do
         y1T = fromIntegral ((w1v `shiftR` 8) .&. 0xFF) :: Int
         y1B = fromIntegral (w1v .&. 0xFF) :: Int
 
-        inW0 = win0En && inRange y0T y0B y
-        inW1 = win1En && inRange y1T y1B y
+        inW0 = win0En && inRangeY y0T y0B y
+        inW1 = win1En && inRangeY y1T y1B y
 
     let goOw !x
             | x >= 240 = pure ()
             | otherwise = do
                 isOw <- MV.unsafeRead objWin x
-                let insideW0 = inW0 && inRange x0L x0R x
-                    insideW1 = inW1 && inRange x1L x1R x
+                let insideW0 = inW0 && inRangeX x0L x0R x
+                    insideW1 = inW1 && inRangeX x1L x1R x
                 when (isOw /= 0 && not insideW0 && not insideW1) $
                     MV.unsafeWrite mask x objWMask
                 goOw (x + 1)

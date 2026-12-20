@@ -109,10 +109,7 @@ newBus cart = do
     MV.write waitStates 15 4
     MV.write waitStates 16 0
     MV.write waitStates 17 2
-    MV.write ioRegs 0x21  0x01 -- BG2PA default 0x0100 (1.0)
-    MV.write ioRegs 0x27  0x01 -- BG2PD default 0x0100 (1.0)
-    MV.write ioRegs 0x31  0x01 -- BG3PA default 0x0100 (1.0)
-    MV.write ioRegs 0x37  0x01 -- BG3PD default 0x0100 (1.0)
+    -- BG2PA..BG3PD default to 0x0000 at hardware/BIOS reset (matches mGBA GBASkipBIOS)
     MV.write ioRegs 0x88  0x00
     MV.write ioRegs 0x89  0x02 -- SOUNDBIAS default 0x0200
     MV.write ioRegs 0x130 0xFF
@@ -195,7 +192,7 @@ read8 Bus{..} addr = case addr `shiftR` 24 of
     0x00 -> if addr < 0x4000
             then do
                 curPc <- (fromIntegral <$> readScalarW64 busScalars 21 :: IO Word32)
-                w <- if curPc < 0x4000 || (addr >= 0x100 && addr < 0x220)
+                w <- if curPc < 0x4000
                         then do
                             let bw = readBiosWord (addr .&. complement 3)
                             writeIORef lastBiosWord bw

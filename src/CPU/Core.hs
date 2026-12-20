@@ -11,6 +11,7 @@ module CPU.Core
     , getReg
     , setReg
     , stepCPU
+    , stepOneInstruction
     , runCycles
     , triggerIRQ
     ) where
@@ -349,6 +350,22 @@ stepCPU cpu bus = do
     pc0    <- getReg cpu 15
     flags0 <- MV.unsafeRead (cpsr cpu) 0
     stepCPURegs cpu bus False pc0 flags0
+
+stepOneInstruction :: CPU -> Bus -> IO Int
+stepOneInstruction cpu bus = do
+    pc     <- getReg cpu 15
+    flags  <- MV.unsafeRead (cpsr cpu) 0
+    let ScalarSlot pcSlot = slotCurPc
+    if pc < 0x4000
+        then writeScalarW64 (busScalars bus) pcSlot (fromIntegral pc)
+        else do
+            lastPc <- readScalarW64 (busScalars bus) pcSlot
+            when (lastPc < 0x4000) $
+                writeScalarW64 (busScalars bus) pcSlot (fromIntegral pc)
+    let isThumb   = testBit flags 5
+        stepBytes = if isThumb then 2 else 4 :: Word32
+        region    = fromIntegral (pc `shiftR` 24) :: Int
+    stepSingleInstr cpu bus pc flags isThumb stepBytes region
 
 {-# INLINE stepCPURegs #-}
 stepCPURegs :: CPU -> Bus -> Bool -> Word32 -> Word32 -> IO Int
@@ -844,9 +861,10 @@ executeInstruction cpu bus pc flags thumb instruction =
             setReg cpu rd result
             when setFlags $ do
                 let next =
-                        (flags .&. complement 0xC0000000)
+                        (flags .&. complement 0xE0000000)
                         .|. (if testBit result 31 then 0x80000000 else 0)
                         .|. (if result == 0 then 0x40000000 else 0)
+                        .|. (if testBit b 31 then 0x20000000 else 0)
                 writeCPSR cpu next
             setReg cpu 15 (pc + if thumb then 2 else 4)
             pure True
@@ -872,9 +890,10 @@ executeInstruction cpu bus pc flags thumb instruction =
             setReg cpu rdHi hi
             when setFlags $ do
                 let next =
-                        (flags .&. complement 0xC0000000)
+                        (flags .&. complement 0xE0000000)
                         .|. (if testBit hi 31 then 0x80000000 else 0)
                         .|. (if hi == 0 && lo == 0 then 0x40000000 else 0)
+                        .|. (if testBit b 31 then 0x20000000 else 0)
                 writeCPSR cpu next
             setReg cpu 15 (pc + if thumb then 2 else 4)
             pure True

@@ -3,10 +3,11 @@
 module Main (main) where
 
 import Cartridge (Cartridge(..), SensorType(..), loadCartridge)
-import CPU.Core (CPU, newCPU, runCycles)
+import CPU.Core (CPU(..), getReg, newCPU, runCycles, stepOneInstruction)
+import Numeric (showHex)
 import Control.Concurrent (forkOn, newEmptyMVar, newMVar, putMVar, takeMVar)
 import Control.Exception (SomeException, catch)
-import Control.Monad (forever, when, void)
+import Control.Monad (forever, replicateM_, when, void)
 import Data.Bits ((.&.), (.|.), clearBit, complement, setBit, shiftL, shiftR, testBit)
 import Data.ByteString.Unsafe (unsafePackCStringLen, unsafeUseAsCString)
 import IconData (iconRgba64)
@@ -84,10 +85,21 @@ data EmuSession = EmuSession
 main :: IO ()
 main = do
     args <- getArgs
-    let initialRom = case args of
-            (p:_) | take 5 p /= "-psn_" -> Just p
-            _                           -> Nothing
-    runEmulatorApp initialRom
+    case args of
+        ("--oracle-steps" : nStr : romPath : _) -> do
+            Right cart <- loadCartridge romPath
+            bus <- newBus cart
+            cpu <- newCPU cart
+            replicateM_ (read nStr :: Int) (stepOneInstruction cpu bus)
+            rs <- mapM (getReg cpu) [0..15]
+            fl <- MV.read (cpsr cpu) 0
+            let h w = let s = showHex w "" in replicate (8 - length s) '0' <> s
+            putStrLn ("STEP|" <> h (rs !! 15) <> "|" <> h fl <> "|" <> unwords (map h rs))
+        _ -> do
+            let initialRom = case args of
+                    (p:_) | take 5 p /= "-psn_" -> Just p
+                    _                           -> Nothing
+            runEmulatorApp initialRom
 
 savPathFor :: FilePath -> FilePath
 savPathFor path

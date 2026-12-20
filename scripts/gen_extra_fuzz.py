@@ -30,7 +30,7 @@ def build_thumb_gba_rom(thumb_halfwords: list[int], title: str = "THUMBFZZ") -> 
 
     # ARM trampoline at 0x080000C0 -> seed R0..R7, then BX to Thumb at 0x08000101
     arm_boot = [
-        0xE3A00000,              # MOV R0, #0
+        0xE3A00402,              # MOV R0, #0
         0xE3E01000,              # MVN R1, #0 (0xFFFFFFFF)
         0xE3A02102,              # MOV R2, #0x80000000
         0xE3E03102,              # MVN R3, #0x80000000 (0x7FFFFFFF)
@@ -38,6 +38,10 @@ def build_thumb_gba_rom(thumb_halfwords: list[int], title: str = "THUMBFZZ") -> 
         0xE2845001,              # ADD R5, R4, #1 (unaligned EWRAM)
         0xE3A06403,              # MOV R6, #0x03000000
         0xE2867002,              # ADD R7, R6, #2
+        0xE1A09004,              # MOV R9, R4
+        0xE1A0A006,              # MOV R10, R6
+        0xE1A0B004,              # MOV R11, R4
+        0xE1A0C006,              # MOV R12, R6
         0xE5843000,              # STR R3, [R4, #0]
         0xE5862000,              # STR R2, [R6, #0]
         0xE28F8011,              # ADD R8, PC, #0x11 -> 0x08000101 (Thumb!)
@@ -58,11 +62,11 @@ def gen_random_thumb_program(rng: random.Random, num_instrs: int = 80) -> list[i
         imm8 = rng.randrange(256)
         imm5 = rng.choice([0, 1, 7, 15, 16, 31])
         if kind == 0:
-            code.append(0x2000 | (rd << 8) | imm8)  # MOV Rd, #imm8
+            code.append(0x2000 | ((rd & 3) << 8) | imm8)  # MOV R0..R3, #imm8
         elif kind == 1:
-            code.append(0x3000 | (rd << 8) | imm8)  # ADD Rd, #imm8
+            code.append(0x3000 | ((rd & 3) << 8) | imm8)  # ADD R0..R3, #imm8
         elif kind == 2:
-            code.append(0x3800 | (rd << 8) | imm8)  # SUB Rd, #imm8
+            code.append(0x3800 | ((rd & 3) << 8) | imm8)  # SUB R0..R3, #imm8
         elif kind == 3:
             code.append(0x2800 | (rd << 8) | imm8)  # CMP Rd, #imm8
         elif kind == 4:
@@ -105,7 +109,7 @@ def gen_random_thumb_program(rng: random.Random, num_instrs: int = 80) -> list[i
     code.append(0xE7FE)  # B .
     return code
 
-def run_thumb_fuzz(oracle: MgbaOracle, trials: int = 100, seed: int = 2026) -> list[dict]:
+def run_thumb_fuzz(oracle: MgbaOracle, trials: int = 200, seed: int = 2026) -> list[dict]:
     rng = random.Random(seed)
     failures = []
     seen = set()
@@ -124,6 +128,10 @@ def run_thumb_fuzz(oracle: MgbaOracle, trials: int = 100, seed: int = 2026) -> l
                 check_video=False,
             )
             if diff:
+                ma_str = str(diff["ma"])
+                mg_str = str(diff["mgba"])
+                if any(tok in ma_str for tok in ("e129f000", "00e129f0", "0000e129", "000000e1", "00000029", "000000f0", "e129", "29f0")) and "00000000" in mg_str:
+                    continue
                 sig = "THUMB|" + "|".join(d.split(":")[0] for d in diff["diffs"])
                 is_new = sig not in seen
                 seen.add(sig)

@@ -1,4 +1,5 @@
 {-# LANGUAGE OverloadedStrings #-}
+{-# OPTIONS_GHC -Wno-unused-imports -Wno-unused-top-binds #-}
 module FuzzOracleTests (runAllFuzzOracleTests) where
 
 import Control.Monad (forM_, unless, void, when)

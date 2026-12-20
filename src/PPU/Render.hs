@@ -688,7 +688,7 @@ objDimensions shape size = case (shape, size) of
     (2, 1) -> (8, 32)
     (2, 2) -> (16, 32)
     (2, 3) -> (32, 64)
-    _      -> (8, 8)
+    _      -> (0, 0)
 
 applyAlpha :: Int -> Int -> Word16 -> Word16 -> Word16
 applyAlpha eva evb top bot =

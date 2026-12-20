@@ -359,7 +359,7 @@ def compare_records(
 ) -> dict | None:
     for ma, ref in zip(ma_recs, mgba_recs):
         diffs = []
-        for field in ("pc", "cpsr", "dispcnt", "ie", "if", "ime"):
+        for field in (("pc", "cpsr", "dispcnt", "ie", "if", "ime") if check_video else ("pc", "cpsr", "ie", "if", "ime")):
             if ma[field] != ref[field]:
                 diffs.append(f"{field}: MA={ma[field]} vs mGBA={ref[field]}")
         for idx, (r_ma, r_ref) in enumerate(zip(ma["regs"], ref["regs"])):

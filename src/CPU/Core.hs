@@ -254,6 +254,15 @@ triggerIRQ cpu = do
             setReg cpu 14 (pc + 4)
             setReg cpu 15 0x00000018
 
+triggerUndef :: CPU -> Word32 -> Bool -> IO ()
+triggerUndef cpu pc thumb = do
+    flags <- MV.unsafeRead (cpsr cpu) 0
+    MV.unsafeWrite (spsr cpu) 5 flags
+    let undFlags = (flags .&. complement 0x3F) .|. 0x9B
+    writeCPSR cpu undFlags
+    setReg cpu 14 (pc + if thumb then 2 else 4)
+    setReg cpu 15 0x00000004
+
 {-# INLINE checkCondition #-}
 checkCondition :: Word32 -> Condition -> Bool
 checkCondition flags cond =
@@ -983,12 +992,8 @@ executeInstruction cpu bus pc flags thumb instruction =
             setReg cpu 15 (pc + 4)
             pure True
 
-        Unknown word -> do
-            putStrLn
-                ( (if thumb then "Unimplemented THUMB at 0x"
-                            else "Unimplemented ARM at 0x")
-                  <> showHexWord pc <> ": 0x" <> showHexWord word
-                )
+        Unknown _ -> do
+            triggerUndef cpu pc thumb
             pure False
 
 {-# INLINE executeAlu #-}

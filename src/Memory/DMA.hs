@@ -166,11 +166,11 @@ executeDmaTransfer ops bus ch base ctrl = do
                 | otherwise = do
                     if is32Bit
                         then do
-                            v <- dmaRead32 ops sAddr
+                            v <- if (sAddr `shiftR` 24) < 2 then pure 0 else dmaRead32 ops sAddr
                             writeScalarW64 (busScalars bus) 20 . fromIntegral $ v
                             dmaWrite32 ops dAddr v
                         else do
-                            v <- dmaRead16 ops sAddr
+                            v <- if (sAddr `shiftR` 24) < 2 then pure 0 else dmaRead16 ops sAddr
                             let v32 = (fromIntegral v .|. (fromIntegral v `shiftL` 16)) :: Word32
                             writeScalarW64 (busScalars bus) 20 . fromIntegral $ v32
                             dmaWrite16 ops dAddr v

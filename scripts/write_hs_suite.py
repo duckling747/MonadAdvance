@@ -47,7 +47,7 @@ def main():
         "import System.Exit (exitFailure)",
         "import Cartridge (Cartridge(..), SensorType(..), SaveType(..), loadCartridge)",
         "import CPU.Core (CPU(..), getReg, newCPU, runCycles, stepCPU)",
-        "import Memory.Bus (newBus)",
+        "import Memory.Bus (Bus(..), newBus, readSlotInt, slotAudioBufLen, writeSlotInt)",
         "import PPU.PPU (beginScanline, enterHBlank)",
         "import PPU.Render (RenderBuffers(..), newRenderBuffers)",
         "",
@@ -168,19 +168,32 @@ def main():
         out.append("            rbufs <- newRenderBuffers")
         out.append("            fb <- SMV.replicate (240 * 160) 0")
         out.append("            crcRef <- newIORef ([] :: [Word32])")
+        out.append("            audFramesRef <- newIORef (0 :: Int)")
+        out.append("            audNonZeroRef <- newIORef (0 :: Int)")
         out.append(f"            forM_ [0 .. {frames - 1} :: Int] $ \\f -> do")
+        out.append("                writeSlotInt bus slotAudioBufLen 0")
         out.append("                forM_ [0 .. 159 :: Word16] $ \\ln -> beginScanline cpu bus rbufs fb ln >> runCycles cpu bus True 1006 >> enterHBlank cpu bus rbufs fb ln >> runCycles cpu bus False 226")
         out.append("                forM_ [160 .. 227 :: Word16] $ \\ln -> beginScanline cpu bus rbufs fb ln >> runCycles cpu bus False 960 >> enterHBlank cpu bus rbufs fb ln >> runCycles cpu bus False 272")
+        out.append("                aLen <- readSlotInt bus slotAudioBufLen")
+        out.append("                when (aLen > 0) $ do")
+        out.append("                    modifyIORef' audFramesRef (+ 1)")
+        out.append("                    hasNonZero <- let go !i | i >= aLen = pure False | otherwise = do { s <- SMV.read (rawAudioBuf bus) i; if s /= 0 then pure True else go (i + 1) } in go 0")
+        out.append("                    when hasNonZero $ modifyIORef' audNonZeroRef (+ 1)")
         out.append("                when (f >= 1) $ do")
         out.append("                    vCrc <- crc32RawVideo (rbRawFb rbufs)")
         out.append("                    when (vCrc /= 0x35B9EF0C && vCrc /= 0x6A9F3166) $ modifyIORef' crcRef (vCrc :)")
         out.append("            actualCrcs <- nub . reverse <$> readIORef crcRef")
+        out.append("            audFrames <- readIORef audFramesRef")
+        out.append("            audNonZero <- readIORef audNonZeroRef")
         out.append(f"            let expectedCrcs = [{", ".join(f"0x{w:08x}" for w in exp_crcs)}] :: [Word32]")
         out.append("            let alignedCrcs = dropWhile (`notElem` take 1 expectedCrcs) actualCrcs")
         out.append("            unless (alignedCrcs == expectedCrcs) $ do")
         out.append(f"                putStrLn (\"FAIL [{tname}]: rendered CRC sequence mismatch (got \" <> show (length actualCrcs) <> \" vs expected \" <> show (length expectedCrcs) <> \")\")")
         out.append("                exitFailure")
-        out.append(f"            putStrLn (\"PASS: {tname} ({rc['rom_name']} - \" <> show (length expectedCrcs) <> \" rendered frames pixel-identical to mGBA)\")")
+        out.append("            unless (audFrames > 0) $ do")
+        out.append(f"                putStrLn (\"FAIL [{tname}]: expected active commercial game audio output (audFrames=\" <> show audFrames <> \", nonZero=\" <> show audNonZero <> \")\")")
+        out.append("                exitFailure")
+        out.append(f"            putStrLn (\"PASS: {tname} ({rc['rom_name']} - \" <> show (length expectedCrcs) <> \" frames pixel-identical + \" <> show audNonZero <> \"/\" <> show audFrames <> \" active audio frames)\")")
         out.append("")
 
     out.append("runAllFuzzOracleTests :: IO ()")

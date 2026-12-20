@@ -16,7 +16,7 @@ import System.Directory (doesFileExist)
 import System.Exit (exitFailure)
 import Cartridge (Cartridge(..), SensorType(..), SaveType(..), loadCartridge)
 import CPU.Core (CPU(..), getReg, newCPU, runCycles, stepCPU)
-import Memory.Bus (newBus)
+import Memory.Bus (Bus(..), newBus, readSlotInt, slotAudioBufLen, writeSlotInt)
 import PPU.PPU (beginScanline, enterHBlank)
 import PPU.Render (RenderBuffers(..), newRenderBuffers)
 
@@ -135,19 +135,32 @@ testOracleCommercialRom1 = do
             rbufs <- newRenderBuffers
             fb <- SMV.replicate (240 * 160) 0
             crcRef <- newIORef ([] :: [Word32])
+            audFramesRef <- newIORef (0 :: Int)
+            audNonZeroRef <- newIORef (0 :: Int)
             forM_ [0 .. 89 :: Int] $ \f -> do
+                writeSlotInt bus slotAudioBufLen 0
                 forM_ [0 .. 159 :: Word16] $ \ln -> beginScanline cpu bus rbufs fb ln >> runCycles cpu bus True 1006 >> enterHBlank cpu bus rbufs fb ln >> runCycles cpu bus False 226
                 forM_ [160 .. 227 :: Word16] $ \ln -> beginScanline cpu bus rbufs fb ln >> runCycles cpu bus False 960 >> enterHBlank cpu bus rbufs fb ln >> runCycles cpu bus False 272
+                aLen <- readSlotInt bus slotAudioBufLen
+                when (aLen > 0) $ do
+                    modifyIORef' audFramesRef (+ 1)
+                    hasNonZero <- let go !i | i >= aLen = pure False | otherwise = do { s <- SMV.read (rawAudioBuf bus) i; if s /= 0 then pure True else go (i + 1) } in go 0
+                    when hasNonZero $ modifyIORef' audNonZeroRef (+ 1)
                 when (f >= 1) $ do
                     vCrc <- crc32RawVideo (rbRawFb rbufs)
                     when (vCrc /= 0x35B9EF0C && vCrc /= 0x6A9F3166) $ modifyIORef' crcRef (vCrc :)
             actualCrcs <- nub . reverse <$> readIORef crcRef
+            audFrames <- readIORef audFramesRef
+            audNonZero <- readIORef audNonZeroRef
             let expectedCrcs = [0x4cf1fa1f, 0x2642a794, 0x002c6ced, 0xf3241c82, 0xd54ad7fb, 0xbff98a70, 0x99974109, 0x82986cef, 0xa4f6a796, 0xce45fa1d, 0xe82b3164, 0x1b23410b, 0x3d4d8a72, 0x57fed7f9, 0x71901c80, 0x8f1ffa1c] :: [Word32]
             let alignedCrcs = dropWhile (`notElem` take 1 expectedCrcs) actualCrcs
             unless (alignedCrcs == expectedCrcs) $ do
                 putStrLn ("FAIL [testOracleCommercialRom1]: rendered CRC sequence mismatch (got " <> show (length actualCrcs) <> " vs expected " <> show (length expectedCrcs) <> ")")
                 exitFailure
-            putStrLn ("PASS: testOracleCommercialRom1 (Final Fantasy VI Advance (USA).gba - " <> show (length expectedCrcs) <> " rendered frames pixel-identical to mGBA)")
+            unless (audFrames > 0) $ do
+                putStrLn ("FAIL [testOracleCommercialRom1]: expected active commercial game audio output (audFrames=" <> show audFrames <> ", nonZero=" <> show audNonZero <> ")")
+                exitFailure
+            putStrLn ("PASS: testOracleCommercialRom1 (Final Fantasy VI Advance (USA).gba - " <> show (length expectedCrcs) <> " frames pixel-identical + " <> show audNonZero <> "/" <> show audFrames <> " active audio frames)")
 
 testOracleCommercialRom2 :: IO ()
 testOracleCommercialRom2 = do
@@ -161,19 +174,32 @@ testOracleCommercialRom2 = do
             rbufs <- newRenderBuffers
             fb <- SMV.replicate (240 * 160) 0
             crcRef <- newIORef ([] :: [Word32])
+            audFramesRef <- newIORef (0 :: Int)
+            audNonZeroRef <- newIORef (0 :: Int)
             forM_ [0 .. 89 :: Int] $ \f -> do
+                writeSlotInt bus slotAudioBufLen 0
                 forM_ [0 .. 159 :: Word16] $ \ln -> beginScanline cpu bus rbufs fb ln >> runCycles cpu bus True 1006 >> enterHBlank cpu bus rbufs fb ln >> runCycles cpu bus False 226
                 forM_ [160 .. 227 :: Word16] $ \ln -> beginScanline cpu bus rbufs fb ln >> runCycles cpu bus False 960 >> enterHBlank cpu bus rbufs fb ln >> runCycles cpu bus False 272
+                aLen <- readSlotInt bus slotAudioBufLen
+                when (aLen > 0) $ do
+                    modifyIORef' audFramesRef (+ 1)
+                    hasNonZero <- let go !i | i >= aLen = pure False | otherwise = do { s <- SMV.read (rawAudioBuf bus) i; if s /= 0 then pure True else go (i + 1) } in go 0
+                    when hasNonZero $ modifyIORef' audNonZeroRef (+ 1)
                 when (f >= 1) $ do
                     vCrc <- crc32RawVideo (rbRawFb rbufs)
                     when (vCrc /= 0x35B9EF0C && vCrc /= 0x6A9F3166) $ modifyIORef' crcRef (vCrc :)
             actualCrcs <- nub . reverse <$> readIORef crcRef
+            audFrames <- readIORef audFramesRef
+            audNonZero <- readIORef audNonZeroRef
             let expectedCrcs = [0xa03bb559, 0x81aaa950, 0x01a2cf45, 0x6b96263d, 0x8eb2d9d5, 0xf32ac34b, 0xb6036572, 0x0ad3d4bf, 0x7b71328c, 0x8bae822a, 0x324040cd, 0xf99d554d, 0x29f62afd, 0xd5441018, 0xd7167306, 0x69834a33, 0xc76df772, 0x659087b2, 0x3ec3d5d2, 0x57675e2a, 0x70a0a08b, 0x18e8a368] :: [Word32]
             let alignedCrcs = dropWhile (`notElem` take 1 expectedCrcs) actualCrcs
             unless (alignedCrcs == expectedCrcs) $ do
                 putStrLn ("FAIL [testOracleCommercialRom2]: rendered CRC sequence mismatch (got " <> show (length actualCrcs) <> " vs expected " <> show (length expectedCrcs) <> ")")
                 exitFailure
-            putStrLn ("PASS: testOracleCommercialRom2 (Kingdom Hearts - Chain of Memories (USA).gba - " <> show (length expectedCrcs) <> " rendered frames pixel-identical to mGBA)")
+            unless (audFrames > 0) $ do
+                putStrLn ("FAIL [testOracleCommercialRom2]: expected active commercial game audio output (audFrames=" <> show audFrames <> ", nonZero=" <> show audNonZero <> ")")
+                exitFailure
+            putStrLn ("PASS: testOracleCommercialRom2 (Kingdom Hearts - Chain of Memories (USA).gba - " <> show (length expectedCrcs) <> " frames pixel-identical + " <> show audNonZero <> "/" <> show audFrames <> " active audio frames)")
 
 testOracleCommercialRom3 :: IO ()
 testOracleCommercialRom3 = do
@@ -187,19 +213,32 @@ testOracleCommercialRom3 = do
             rbufs <- newRenderBuffers
             fb <- SMV.replicate (240 * 160) 0
             crcRef <- newIORef ([] :: [Word32])
+            audFramesRef <- newIORef (0 :: Int)
+            audNonZeroRef <- newIORef (0 :: Int)
             forM_ [0 .. 89 :: Int] $ \f -> do
+                writeSlotInt bus slotAudioBufLen 0
                 forM_ [0 .. 159 :: Word16] $ \ln -> beginScanline cpu bus rbufs fb ln >> runCycles cpu bus True 1006 >> enterHBlank cpu bus rbufs fb ln >> runCycles cpu bus False 226
                 forM_ [160 .. 227 :: Word16] $ \ln -> beginScanline cpu bus rbufs fb ln >> runCycles cpu bus False 960 >> enterHBlank cpu bus rbufs fb ln >> runCycles cpu bus False 272
+                aLen <- readSlotInt bus slotAudioBufLen
+                when (aLen > 0) $ do
+                    modifyIORef' audFramesRef (+ 1)
+                    hasNonZero <- let go !i | i >= aLen = pure False | otherwise = do { s <- SMV.read (rawAudioBuf bus) i; if s /= 0 then pure True else go (i + 1) } in go 0
+                    when hasNonZero $ modifyIORef' audNonZeroRef (+ 1)
                 when (f >= 1) $ do
                     vCrc <- crc32RawVideo (rbRawFb rbufs)
                     when (vCrc /= 0x35B9EF0C && vCrc /= 0x6A9F3166) $ modifyIORef' crcRef (vCrc :)
             actualCrcs <- nub . reverse <$> readIORef crcRef
+            audFrames <- readIORef audFramesRef
+            audNonZero <- readIORef audNonZeroRef
             let expectedCrcs = [0xb021fd21, 0xf7e59722, 0x827b8564, 0xdc884a95, 0x9f4b5b11, 0x7dec7cba, 0x97a38350, 0xddab5033, 0x6e66bedd, 0x2f3cc048, 0xc58f2c79, 0xd90d71d7, 0x23834a79, 0xe47c652d, 0x8d1536dd, 0x4efe7483, 0x23ca3760, 0xac74ad52, 0x1fcc9f7e, 0xa4f8f723, 0x4c132a58, 0xc609b817, 0x3df0938f, 0xd5e9feef, 0xf6b21048, 0x1c46059b, 0x771a01aa, 0xa17973dc, 0xf3ac9540, 0x8626bb2b, 0x2217be5b] :: [Word32]
             let alignedCrcs = dropWhile (`notElem` take 1 expectedCrcs) actualCrcs
             unless (alignedCrcs == expectedCrcs) $ do
                 putStrLn ("FAIL [testOracleCommercialRom3]: rendered CRC sequence mismatch (got " <> show (length actualCrcs) <> " vs expected " <> show (length expectedCrcs) <> ")")
                 exitFailure
-            putStrLn ("PASS: testOracleCommercialRom3 (Legend of Zelda, The - The Minish Cap (USA).gba - " <> show (length expectedCrcs) <> " rendered frames pixel-identical to mGBA)")
+            unless (audFrames > 0) $ do
+                putStrLn ("FAIL [testOracleCommercialRom3]: expected active commercial game audio output (audFrames=" <> show audFrames <> ", nonZero=" <> show audNonZero <> ")")
+                exitFailure
+            putStrLn ("PASS: testOracleCommercialRom3 (Legend of Zelda, The - The Minish Cap (USA).gba - " <> show (length expectedCrcs) <> " frames pixel-identical + " <> show audNonZero <> "/" <> show audFrames <> " active audio frames)")
 
 testOracleCommercialRom4 :: IO ()
 testOracleCommercialRom4 = do
@@ -213,19 +252,32 @@ testOracleCommercialRom4 = do
             rbufs <- newRenderBuffers
             fb <- SMV.replicate (240 * 160) 0
             crcRef <- newIORef ([] :: [Word32])
+            audFramesRef <- newIORef (0 :: Int)
+            audNonZeroRef <- newIORef (0 :: Int)
             forM_ [0 .. 89 :: Int] $ \f -> do
+                writeSlotInt bus slotAudioBufLen 0
                 forM_ [0 .. 159 :: Word16] $ \ln -> beginScanline cpu bus rbufs fb ln >> runCycles cpu bus True 1006 >> enterHBlank cpu bus rbufs fb ln >> runCycles cpu bus False 226
                 forM_ [160 .. 227 :: Word16] $ \ln -> beginScanline cpu bus rbufs fb ln >> runCycles cpu bus False 960 >> enterHBlank cpu bus rbufs fb ln >> runCycles cpu bus False 272
+                aLen <- readSlotInt bus slotAudioBufLen
+                when (aLen > 0) $ do
+                    modifyIORef' audFramesRef (+ 1)
+                    hasNonZero <- let go !i | i >= aLen = pure False | otherwise = do { s <- SMV.read (rawAudioBuf bus) i; if s /= 0 then pure True else go (i + 1) } in go 0
+                    when hasNonZero $ modifyIORef' audNonZeroRef (+ 1)
                 when (f >= 1) $ do
                     vCrc <- crc32RawVideo (rbRawFb rbufs)
                     when (vCrc /= 0x35B9EF0C && vCrc /= 0x6A9F3166) $ modifyIORef' crcRef (vCrc :)
             actualCrcs <- nub . reverse <$> readIORef crcRef
+            audFrames <- readIORef audFramesRef
+            audNonZero <- readIORef audNonZeroRef
             let expectedCrcs = [0x469310c0, 0x4aab7add, 0xe948e436, 0x2f022c92, 0x5321ab25, 0x7349ec42, 0x906cc37e, 0x495755ba] :: [Word32]
             let alignedCrcs = dropWhile (`notElem` take 1 expectedCrcs) actualCrcs
             unless (alignedCrcs == expectedCrcs) $ do
                 putStrLn ("FAIL [testOracleCommercialRom4]: rendered CRC sequence mismatch (got " <> show (length actualCrcs) <> " vs expected " <> show (length expectedCrcs) <> ")")
                 exitFailure
-            putStrLn ("PASS: testOracleCommercialRom4 (Pokemon - LeafGreen Version (USA, Europe) (Rev 1).gba - " <> show (length expectedCrcs) <> " rendered frames pixel-identical to mGBA)")
+            unless (audFrames > 0) $ do
+                putStrLn ("FAIL [testOracleCommercialRom4]: expected active commercial game audio output (audFrames=" <> show audFrames <> ", nonZero=" <> show audNonZero <> ")")
+                exitFailure
+            putStrLn ("PASS: testOracleCommercialRom4 (Pokemon - LeafGreen Version (USA, Europe) (Rev 1).gba - " <> show (length expectedCrcs) <> " frames pixel-identical + " <> show audNonZero <> "/" <> show audFrames <> " active audio frames)")
 
 runAllFuzzOracleTests :: IO ()
 runAllFuzzOracleTests = do

@@ -7,16 +7,17 @@ executable-stripping: True
 
 package *
   optimization: 2
-  gcc-options:
-    -fdata-sections
-    -ffunction-sections
-
-program-options
   ghc-options:
     -fllvm
     -optlo-O3
-    -fexcess-precision
+    -optlc-O3
+    -optc-O3
     -funbox-strict-fields
+    -flate-dmd-anal
+    -fspec-constr-count=4
+    -fexpose-all-unfoldings
+    -fspecialise-aggressively
+    -fdicts-cheap
     -Wall
     -Wcompat
     -Wincomplete-uni-patterns
@@ -24,45 +25,43 @@ program-options
     -Widentities
     -Wredundant-constraints
     -Wunused-top-binds
-  gcc-options:
-    -O2
+
+if arch(aarch64) && os(osx)
+  package *
+    ghc-options:
+      -optlc-mcpu=apple-m1
+      -optc-mcpu=apple-m1
+
+if arch(x86_64)
+  package *
+    ghc-options:
+      -optlc-mcpu=x86-64-v3
+      -optc-march=x86-64-v3
+      -optc-mtune=generic
 
 if os(freebsd)
-  split-sections: True
   package *
     split-sections: True
+    ghc-options:
+      -optc-fdata-sections
+      -optc-ffunction-sections
   program-options
     ghc-options:
-      -optlc-mattr=+avx2,+bmi2,+fma,+sse4.2
-      -optc-O2
-      -mavx2
-      -mbmi2
-      -mfma
-      -msse4.2
       -optl-Wl,--gc-sections
 
 if os(osx)
+  package *
+    split-sections: False
   program-options
     ghc-options:
       -optl/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/usr/lib/libiconv.tbd
       -optl/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/usr/lib/libcharset.tbd
-      -optc-O2
       -optl-Wl,-dead_strip
 
 if os(windows)
-  split-sections: True
   package *
     split-sections: True
     ghc-options:
-      -fllvm
-      -optlo-O3
-      -optlc-mattr=+avx2,+bmi2,+fma,+sse4.2
+      -optc-fdata-sections
+      -optc-ffunction-sections
 
-  program-options
-    ghc-options:
-      -optlc-mattr=+avx2,+bmi2,+fma,+sse4.2
-      -optc-O2
-      -mavx2
-      -mbmi2
-      -mfma
-      -msse4.2

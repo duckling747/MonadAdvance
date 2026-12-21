@@ -20,7 +20,7 @@ name:               monadadvance
 -- PVP summary:     +-+------- breaking API changes
 --                  | | +----- non-breaking API additions
 --                  | | | +--- code changes with no API change
-version:            3.0.0.1
+version:            3.0.0.2
 stability:          stable
 
 -- A short (one-line) description of the package.
@@ -57,11 +57,7 @@ source-repository head
   type:     git
   location: https://github.com/duckling747/MonadAdvance.git
 
-common warnings
-    ghc-options: -Wall -O2 -funbox-strict-fields -fexpose-all-unfoldings -fspecialise-aggressively -flate-dmd-anal -fdicts-cheap
-
 library
-    import:           warnings
     exposed-modules:
         Cartridge
         Memory.Types
@@ -88,7 +84,6 @@ library
     default-language: GHC2024
 
 executable monadadvance
-    import:           warnings
     main-is:          Main.hs
     other-modules:
         UI
@@ -110,7 +105,6 @@ executable monadadvance
         extra-libraries: winmm
 
 test-suite monadadvance-test
-    import:           warnings
     type:             exitcode-stdio-1.0
     main-is:          Main.hs
     other-modules:    FuzzOracleTests
